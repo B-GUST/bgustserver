@@ -1,0 +1,20 @@
+[package]
+name = "bgustserver"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+axum = "0.7"
+tokio = { version = "1.36", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tower-http = { version = "0.5", features = ["fs", "cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1.0"
+dioxus = { version = "0.5", features = ["fullstack"] }
+bgustcrawler = { path = "../bgustcrawler" }
+petgraph = { version = "0.8.3", features = ["serde"] }
+uuid = { version = "1.23.1", features = ["v4", "serde"] }
+rdkafka = { version = "0.39.0", features = ["cmake-build"] }
+surrealdb = { version = "3.1.0", features = ["protocol-http"] }
