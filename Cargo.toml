@@ -17,4 +17,11 @@ bgustcrawler = { path = "../bgustcrawler" }
 petgraph = { version = "0.8.3", features = ["serde"] }
 uuid = { version = "1.23.1", features = ["v4", "serde"] }
 rdkafka = { version = "0.39.0", features = ["cmake-build"] }
-surrealdb = { version = "3.1.0", features = ["protocol-http"] }
+surrealdb = { version = "3.1.0", features = ["protocol-http", "protocol-ws"] }
+jsonwebtoken = "9.3.0"
+aes-gcm = "0.10.3"
+base64 = "0.22.0"
+hex = "0.4.3"
+rand = "0.8.5"
+sha2 = "0.10.8"
+polars = { version = "0.41.3", features = ["parquet"] }

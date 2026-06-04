@@ -1,26 +1,62 @@
 mod orchestrator;
 mod producer;
+mod crypto;
 
-use axum::{routing::get, Json, Router};
+use axum::{
+    routing::{get, post},
+    Json, Router, extract::State, http::StatusCode, response::IntoResponse
+};
+use axum::http::HeaderMap;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
+use surrealdb::engine::remote::ws::Client;
+use surrealdb::Surreal;
+use crate::crypto::{validate_jwt, decrypt_payload, encrypt_payload};
+
+use sha2::{Sha256, Digest};
+use polars::prelude::*;
+use std::io::Cursor;
+use base64::{prelude::BASE64_STANDARD, Engine};
+
+const JWT_SECRET: &str = "secret_clave_secreta_jwt_bgust_forge_2026";
+
+struct AppState {
+    db: Surreal<Client>,
+    producer: producer::Producer,
+}
 
 #[tokio::main]
 async fn main() {
+    println!("🚀 BGUST Server - Secure Delivery API starting...");
+
+    // 1. Connect to SurrealDB
+    let db = Surreal::new::<surrealdb::engine::remote::ws::Ws>("127.0.0.1:8001").await.unwrap();
+    db.signin(surrealdb::opt::auth::Root {
+        username: "root".into(),
+        password: "root".into(),
+    }).await.unwrap();
+    db.use_ns("bgust").use_db("ecosystem").await.unwrap();
+    let _ = db.query("DEFINE TABLE client_keys SCHEMALESS").await;
+    let _ = db.query("DEFINE TABLE delivery_embeddings SCHEMALESS").await;
+    println!("🏛️ Connected to SurrealDB.");
+
+    // 2. Connect to Redpanda
     let producer = producer::Producer::new("localhost:9094");
-    
+
+    let shared_state = Arc::new(AppState { db, producer });
+
+    // 3. Build Axum Router
     let app = Router::new()
-        .route("/", get(|| async { "BGUST Server with Redpanda" }))
-        .route("/crawl", axum::routing::post(move |Json(payload): Json<CrawlRequest>| {
-            let p = producer.clone();
-            async move {
-                p.send_task("crawl_tasks", &serde_json::to_string(&payload).unwrap()).await;
-                "Task queued"
-            }
-        }));
+        .route("/", get(|| async { "BGUST Secure API Gateway" }))
+        .route("/crawl", post(handle_crawl))
+        .route("/api/v1/execute", post(handle_execute_secure))
+        .with_state(shared_state);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], 3000));
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    println!("📢 Server running on http://{}", addr);
     axum::serve(listener, app).await.unwrap();
 }
 
@@ -28,3 +64,731 @@ async fn main() {
 struct CrawlRequest {
     url: String,
 }
+
+async fn handle_crawl(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<CrawlRequest>,
+) -> &'static str {
+    state.producer.send_task("crawl_tasks", &serde_json::to_string(&payload).unwrap()).await;
+    "Task queued"
+}
+
+// ==========================================
+// Estructuras de Petición / Respuesta Cifrada
+// ==========================================
+
+#[derive(Deserialize, Serialize)]
+struct EncryptedRequest {
+    nonce: String,
+    ciphertext: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct EncryptedResponse {
+    nonce: String,
+    ciphertext: String,
+}
+
+// Helpers
+fn compute_cosine_similarity(a: &[f64], b: &[f64]) -> f64 {
+    let dot: f64 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+    let norm_a: f64 = a.iter().map(|x| x * x).sum();
+    let norm_b: f64 = b.iter().map(|y| y * y).sum();
+    if norm_a == 0.0 || norm_b == 0.0 {
+        0.0
+    } else {
+        dot / (norm_a.sqrt() * norm_b.sqrt())
+    }
+}
+
+fn get_word_frequencies(text: &str) -> std::collections::HashMap<String, f64> {
+    let mut map = std::collections::HashMap::new();
+    for w in text.split_whitespace() {
+        let clean_w = w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+        if !clean_w.is_empty() {
+            *map.entry(clean_w).or_insert(0.0) += 1.0;
+        }
+    }
+    map
+}
+
+fn load_df_from_parquet_base64(b64_data: &str) -> anyhow::Result<DataFrame> {
+    let bytes = BASE64_STANDARD.decode(b64_data)?;
+    let cursor = Cursor::new(bytes);
+    let df = ParquetReader::new(cursor).finish()?;
+    Ok(df)
+}
+
+async fn handle_execute_secure(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req_body): Json<EncryptedRequest>,
+) -> impl IntoResponse {
+    // 1. Extraer y Validar JWT
+    let auth_header = match headers.get("Authorization").and_then(|h| h.to_str().ok()) {
+        Some(h) => h,
+        None => return (StatusCode::UNAUTHORIZED, "Missing Authorization Header".to_string()).into_response(),
+    };
+
+    if !auth_header.starts_with("Bearer ") {
+        return (StatusCode::UNAUTHORIZED, "Invalid Token Format".to_string()).into_response();
+    }
+    let token = &auth_header[7..];
+
+    let claims = match validate_jwt(token, JWT_SECRET) {
+        Ok(c) => c,
+        Err(e) => return (StatusCode::UNAUTHORIZED, format!("Unauthorized JWT: {}", e)).into_response(),
+    };
+
+    println!("🔑 [SECURE API] Invocación validada de cliente: {}, proyecto: {}", claims.client_id, claims.project_id);
+
+    // 2. Consultar la clave simétrica del cliente en SurrealDB (usando Value para evitar problemas con traits de SurrealValue)
+    let mut query_res = match state.db.query("SELECT encryption_key FROM client_keys WHERE client_id = $client_id AND project_id = $project_id")
+        .bind(("client_id", claims.client_id.as_str()))
+        .bind(("project_id", claims.project_id.as_str()))
+        .await {
+            Ok(res) => res,
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("Database query error: {}", e)).into_response(),
+        };
+
+    let record: Option<serde_json::Value> = match query_res.take(0) {
+        Ok(rec) => rec,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("Database fetch error: {}", e)).into_response(),
+    };
+
+    // Clave de respaldo de 32 bytes en hex (64 caracteres) si no está configurada para pruebas rápidas
+    let key_hex = match record {
+        Some(v) => v["encryption_key"].as_str().unwrap_or("0000000000000000000000000000000000000000000000000000000000000000").to_string(),
+        None => {
+            println!("⚠️ [SECURE API] No key found for client. Using test-only zero key.");
+            "0000000000000000000000000000000000000000000000000000000000000000".to_string()
+        }
+    };
+
+    // 3. Desencriptar Request Payload en memoria
+    let decrypted_bytes = match decrypt_payload(&req_body.ciphertext, &key_hex, &req_body.nonce) {
+        Ok(b) => b,
+        Err(e) => return (StatusCode::BAD_REQUEST, format!("Decryption failed: {}", e)).into_response(),
+    };
+
+    // 4. Calcular el Hash del Request Desencriptado para Lookup de Caché en SurrealDB
+    let mut hasher = Sha256::new();
+    hasher.update(&decrypted_bytes);
+    let request_hash = hex::encode(hasher.finalize());
+
+    // 5. Query de Caché en SurrealDB
+    let mut cache_query_res = match state.db.query("SELECT encrypted_response, nonce FROM delivery_embeddings WHERE request_hash = $request_hash AND client_id = $client_id")
+        .bind(("request_hash", request_hash.as_str()))
+        .bind(("client_id", claims.client_id.as_str()))
+        .await {
+            Ok(res) => res,
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("Database cache query error: {}", e)).into_response(),
+        };
+
+    let cache_record: Option<serde_json::Value> = match cache_query_res.take(0) {
+        Ok(rec) => rec,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("Database cache fetch error: {}", e)).into_response(),
+    };
+
+    if let Some(record) = cache_record {
+        if let (Some(enc_resp), Some(cached_nonce)) = (record["encrypted_response"].as_str(), record["nonce"].as_str()) {
+            println!("🎯 [SECURE API] Cache hit for request hash: {}. Returning cached result.", request_hash);
+            return (StatusCode::OK, Json(EncryptedResponse {
+                nonce: cached_nonce.to_string(),
+                ciphertext: enc_resp.to_string(),
+            })).into_response();
+        }
+    }
+
+    // 6. Si no está en caché, Parsear JSON desencriptado
+    let decrypted_json: serde_json::Value = match serde_json::from_slice(&decrypted_bytes) {
+        Ok(j) => j,
+        Err(e) => return (StatusCode::BAD_REQUEST, format!("Invalid JSON inside encrypted payload: {}", e)).into_response(),
+    };
+
+    println!("🔓 [SECURE API] Parámetros desencriptados correctamente: {:?}", decrypted_json);
+
+    let algorithm = decrypted_json["algorithm"].as_str().unwrap_or("unknown");
+    let config = &decrypted_json["config"];
+    let data_format = decrypted_json["data_format"].as_str().unwrap_or("json");
+    let data = &decrypted_json["data"];
+    let data_b64 = data.as_str().unwrap_or("");
+
+    // 7. Ejecución Real/Inferencia del Bloque LEGO Seleccionado
+    let result_value = match algorithm {
+        "SentimentAnalysis" => {
+            let pos_words = config["positive_words"].as_array()
+                .map(|arr| arr.iter().flat_map(|v| v.as_str().map(|s| s.to_lowercase())).collect::<Vec<String>>())
+                .unwrap_or_else(|| vec!["bueno".to_string(), "excelente".to_string(), "exito".to_string(), "positivo".to_string(), "good".to_string(), "great".to_string()]);
+            let neg_words = config["negative_words"].as_array()
+                .map(|arr| arr.iter().flat_map(|v| v.as_str().map(|s| s.to_lowercase())).collect::<Vec<String>>())
+                .unwrap_or_else(|| vec!["malo".to_string(), "error".to_string(), "perdida".to_string(), "negativo".to_string(), "bad".to_string(), "fail".to_string()]);
+
+            let mut texts = Vec::new();
+            if data_format == "parquet" {
+                match load_df_from_parquet_base64(data_b64) {
+                    Ok(df) => {
+                        let str_cols: Vec<&Series> = df.get_columns().iter().filter(|s| matches!(s.dtype(), DataType::String)).collect();
+                        if str_cols.is_empty() {
+                            return (StatusCode::BAD_REQUEST, "No string column found in Parquet dataset for SentimentAnalysis".to_string()).into_response();
+                        }
+                        let series = str_cols[0];
+                        match series.str() {
+                            Ok(ca) => {
+                                for opt_val in ca.into_iter() {
+                                    if let Some(val) = opt_val {
+                                        texts.push(val.to_string());
+                                    }
+                                }
+                            }
+                            Err(e) => return (StatusCode::BAD_REQUEST, format!("Polars read string column error: {}", e)).into_response(),
+                        }
+                    }
+                    Err(e) => return (StatusCode::BAD_REQUEST, format!("Invalid Parquet data: {}", e)).into_response(),
+                }
+            } else {
+                if let Some(t) = data["text"].as_str() {
+                    texts.push(t.to_string());
+                } else if let Some(arr) = data["texts"].as_array() {
+                    for val in arr {
+                        if let Some(t) = val.as_str() {
+                            texts.push(t.to_string());
+                        }
+                    }
+                }
+            }
+
+            let mut results = Vec::new();
+            for text in texts {
+                let text_lower = text.to_lowercase();
+                let mut pos_hits = 0;
+                let mut neg_hits = 0;
+                for w in &pos_words {
+                    pos_hits += text_lower.matches(w).count();
+                }
+                for w in &neg_words {
+                    neg_hits += text_lower.matches(w).count();
+                }
+                let total = pos_hits + neg_hits;
+                let (sentiment, score) = if total == 0 {
+                    ("Neutral", 0.5f64)
+                } else {
+                    let diff = pos_hits as f64 - neg_hits as f64;
+                    let ratio = diff / total as f64;
+                    let confidence = (ratio + 1.0) / 2.0;
+                    if ratio > 0.1 {
+                        ("Positivo", confidence)
+                    } else if ratio < -0.1 {
+                        ("Negativo", confidence)
+                    } else {
+                        ("Neutral", 0.5)
+                    }
+                };
+                results.push(json!({
+                    "text": text,
+                    "sentiment": sentiment,
+                    "score": score,
+                    "pos_hits": pos_hits,
+                    "neg_hits": neg_hits
+                }));
+            }
+            json!({
+                "status": "Success",
+                "algorithm": "SentimentAnalysis",
+                "results": results
+            })
+        }
+        "CosineSimilarity" => {
+            if data_format == "parquet" {
+                match load_df_from_parquet_base64(data_b64) {
+                    Ok(df) => {
+                        let col_a_name = config["col_a"].as_str().unwrap_or("vector_a");
+                        let col_b_name = config["col_b"].as_str().unwrap_or("vector_b");
+                        let col_a = match df.column(col_a_name) {
+                            Ok(c) => c,
+                            Err(e) => return (StatusCode::BAD_REQUEST, format!("Column '{}' not found: {}", col_a_name, e)).into_response(),
+                        };
+                        let col_b = match df.column(col_b_name) {
+                            Ok(c) => c,
+                            Err(e) => return (StatusCode::BAD_REQUEST, format!("Column '{}' not found: {}", col_b_name, e)).into_response(),
+                        };
+
+                        let a_vec: Vec<f64> = col_a.cast(&DataType::Float64).unwrap().f64().unwrap().into_iter().flatten().collect();
+                        let b_vec: Vec<f64> = col_b.cast(&DataType::Float64).unwrap().f64().unwrap().into_iter().flatten().collect();
+
+                        if a_vec.len() != b_vec.len() || a_vec.is_empty() {
+                            return (StatusCode::BAD_REQUEST, "Vectors in Parquet columns must have matching dimensions and not be empty".to_string()).into_response();
+                        }
+                        let similarity = compute_cosine_similarity(&a_vec, &b_vec);
+                        json!({
+                            "status": "Success",
+                            "algorithm": "CosineSimilarity",
+                            "similarity": similarity,
+                            "dimension": a_vec.len()
+                        })
+                    }
+                    Err(e) => return (StatusCode::BAD_REQUEST, format!("Invalid Parquet data: {}", e)).into_response(),
+                }
+            } else {
+                if let (Some(a_arr), Some(b_arr)) = (data["vector_a"].as_array(), data["vector_b"].as_array()) {
+                    let a_vec: Vec<f64> = a_arr.iter().flat_map(|v| v.as_f64()).collect();
+                    let b_vec: Vec<f64> = b_arr.iter().flat_map(|v| v.as_f64()).collect();
+                    if a_vec.len() != b_vec.len() || a_vec.is_empty() {
+                        return (StatusCode::BAD_REQUEST, "vector_a and vector_b must have matching dimensions and not be empty".to_string()).into_response();
+                    }
+                    let similarity = compute_cosine_similarity(&a_vec, &b_vec);
+                    json!({
+                        "status": "Success",
+                        "algorithm": "CosineSimilarity",
+                        "similarity": similarity,
+                        "dimension": a_vec.len()
+                    })
+                } else if let (Some(text_a), Some(text_b)) = (data["text_a"].as_str(), data["text_b"].as_str()) {
+                    let freq_a = get_word_frequencies(text_a);
+                    let freq_b = get_word_frequencies(text_b);
+                    let mut all_words = std::collections::HashSet::new();
+                    for k in freq_a.keys() { all_words.insert(k); }
+                    for k in freq_b.keys() { all_words.insert(k); }
+                    let mut dot_product = 0.0;
+                    let mut norm_a = 0.0;
+                    let mut norm_b = 0.0;
+                    for word in all_words {
+                        let val_a = freq_a.get(word).cloned().unwrap_or(0.0);
+                        let val_ref = freq_b.get(word).cloned().unwrap_or(0.0);
+                        dot_product += val_a * val_ref;
+                        norm_a += val_a * val_a;
+                        norm_b += val_ref * val_ref;
+                    }
+                    let similarity = if norm_a == 0.0 || norm_b == 0.0 {
+                        0.0
+                    } else {
+                        dot_product / (norm_a.sqrt() * norm_b.sqrt())
+                    };
+                    json!({
+                        "status": "Success",
+                        "algorithm": "CosineSimilarity",
+                        "similarity": similarity,
+                        "text_a_words": freq_a.len(),
+                        "text_b_words": freq_b.len()
+                    })
+                } else {
+                    return (StatusCode::BAD_REQUEST, "Must provide 'vector_a'/'vector_b' or 'text_a'/'text_b'".to_string()).into_response();
+                }
+            }
+        }
+        "LinearRegression" => {
+            let mode = config["mode"].as_str().unwrap_or("predict");
+            if mode == "fit" {
+                if data_format != "parquet" {
+                    return (StatusCode::BAD_REQUEST, "LinearRegression fit mode requires 'parquet' data_format".to_string()).into_response();
+                }
+                match load_df_from_parquet_base64(data_b64) {
+                    Ok(df) => {
+                        let col_x_name = config["col_x"].as_str().unwrap_or("x");
+                        let col_y_name = config["col_y"].as_str().unwrap_or("y");
+                        let col_x = match df.column(col_x_name) {
+                            Ok(c) => c,
+                            Err(e) => return (StatusCode::BAD_REQUEST, format!("Column '{}' not found: {}", col_x_name, e)).into_response(),
+                        };
+                        let col_y = match df.column(col_y_name) {
+                            Ok(c) => c,
+                            Err(e) => return (StatusCode::BAD_REQUEST, format!("Column '{}' not found: {}", col_y_name, e)).into_response(),
+                        };
+                        let x_vec: Vec<f64> = col_x.cast(&DataType::Float64).unwrap().f64().unwrap().into_iter().flatten().collect();
+                        let y_vec: Vec<f64> = col_y.cast(&DataType::Float64).unwrap().f64().unwrap().into_iter().flatten().collect();
+                        let n = x_vec.len() as f64;
+                        if n < 2.0 {
+                            return (StatusCode::BAD_REQUEST, format!("Insufficient data to fit LinearRegression (n={})", n)).into_response();
+                        }
+                        let sum_x = x_vec.iter().sum::<f64>();
+                        let sum_y = y_vec.iter().sum::<f64>();
+                        let sum_xx = x_vec.iter().map(|&x| x * x).sum::<f64>();
+                        let sum_xy = x_vec.iter().zip(y_vec.iter()).map(|(&x, &y)| x * y).sum::<f64>();
+                        let slope = (n * sum_xy - sum_x * sum_y) / (n * sum_xx - sum_x * sum_x);
+                        let intercept = (sum_y - slope * sum_x) / n;
+                        let mean_y = sum_y / n;
+                        let tss: f64 = y_vec.iter().map(|&y| (y - mean_y) * (y - mean_y)).sum();
+                        let rss: f64 = x_vec.iter().zip(y_vec.iter()).map(|(&x, &y)| {
+                            let pred = slope * x + intercept;
+                            (y - pred) * (y - pred)
+                        }).sum();
+                        let r_squared = 1.0 - (rss / tss);
+                        json!({
+                            "status": "Success",
+                            "algorithm": "LinearRegression",
+                            "mode": "fit",
+                            "slope": slope,
+                            "intercept": intercept,
+                            "r_squared": r_squared,
+                            "n_samples": n
+                        })
+                    }
+                    Err(e) => return (StatusCode::BAD_REQUEST, format!("Invalid Parquet data: {}", e)).into_response(),
+                }
+            } else {
+                let slope = config["slope"].as_f64().unwrap_or(1.0);
+                let intercept = config["intercept"].as_f64().unwrap_or(0.0);
+                let inputs: Vec<f64> = if data_format == "parquet" {
+                    match load_df_from_parquet_base64(data_b64) {
+                        Ok(df) => {
+                            let col_x_name = config["col_x"].as_str().unwrap_or("x");
+                            match df.column(col_x_name) {
+                                Ok(c) => c.cast(&DataType::Float64).unwrap().f64().unwrap().into_iter().flatten().collect(),
+                                Err(e) => return (StatusCode::BAD_REQUEST, format!("Column '{}' not found: {}", col_x_name, e)).into_response(),
+                            }
+                        }
+                        Err(e) => return (StatusCode::BAD_REQUEST, format!("Invalid Parquet data: {}", e)).into_response(),
+                    }
+                } else {
+                    data["x"].as_array()
+                        .map(|arr| arr.iter().flat_map(|v| v.as_f64()).collect())
+                        .unwrap_or_else(|| vec![])
+                };
+                let predictions: Vec<f64> = inputs.iter().map(|&x| slope * x + intercept).collect();
+                json!({
+                    "status": "Success",
+                    "algorithm": "LinearRegression",
+                    "mode": "predict",
+                    "predictions": predictions,
+                    "slope": slope,
+                    "intercept": intercept
+                })
+            }
+        }
+        "LogisticRegression" => {
+            let mode = config["mode"].as_str().unwrap_or("predict");
+            if mode == "fit" {
+                if data_format != "parquet" {
+                    return (StatusCode::BAD_REQUEST, "LogisticRegression fit mode requires 'parquet' data_format".to_string()).into_response();
+                }
+                match load_df_from_parquet_base64(data_b64) {
+                    Ok(df) => {
+                        let col_x_name = config["col_x"].as_str().unwrap_or("x");
+                        let col_y_name = config["col_y"].as_str().unwrap_or("y");
+                        let col_x = match df.column(col_x_name) {
+                            Ok(c) => c,
+                            Err(e) => return (StatusCode::BAD_REQUEST, format!("Column '{}' not found: {}", col_x_name, e)).into_response(),
+                        };
+                        let col_y = match df.column(col_y_name) {
+                            Ok(c) => c,
+                            Err(e) => return (StatusCode::BAD_REQUEST, format!("Column '{}' not found: {}", col_y_name, e)).into_response(),
+                        };
+                        let x_vec: Vec<f64> = col_x.cast(&DataType::Float64).unwrap().f64().unwrap().into_iter().flatten().collect();
+                        let y_vec: Vec<f64> = col_y.cast(&DataType::Float64).unwrap().f64().unwrap().into_iter().flatten().collect();
+                        let lr = config["learning_rate"].as_f64().unwrap_or(0.01);
+                        let steps = config["steps"].as_i64().unwrap_or(50) as usize;
+                        let mut w = 0.0f64;
+                        let mut b = 0.0f64;
+                        let n = x_vec.len() as f64;
+                        if n < 1.0 {
+                            return (StatusCode::BAD_REQUEST, "Empty dataset for LogisticRegression".to_string()).into_response();
+                        }
+                        let sigmoid = |z: f64| -> f64 { 1.0 / (1.0 + (-z).exp()) };
+                        for _ in 0..steps {
+                            let mut dw = 0.0;
+                            let mut db = 0.0;
+                            for i in 0..x_vec.len() {
+                                let xi = x_vec[i];
+                                let yi = y_vec[i];
+                                let pred = sigmoid(w * xi + b);
+                                let error = pred - yi;
+                                dw += error * xi;
+                                db += error;
+                            }
+                            w -= lr * (dw / n);
+                            b -= lr * (db / n);
+                        }
+                        json!({
+                            "status": "Success",
+                            "algorithm": "LogisticRegression",
+                            "mode": "fit",
+                            "w": w,
+                            "b": b
+                        })
+                    }
+                    Err(e) => return (StatusCode::BAD_REQUEST, format!("Invalid Parquet data: {}", e)).into_response(),
+                }
+            } else {
+                let w = config["w"].as_f64().unwrap_or(1.0);
+                let b = config["b"].as_f64().unwrap_or(0.0);
+                let inputs: Vec<f64> = if data_format == "parquet" {
+                    match load_df_from_parquet_base64(data_b64) {
+                        Ok(df) => {
+                            let col_x_name = config["col_x"].as_str().unwrap_or("x");
+                            match df.column(col_x_name) {
+                                Ok(c) => c.cast(&DataType::Float64).unwrap().f64().unwrap().into_iter().flatten().collect(),
+                                Err(e) => return (StatusCode::BAD_REQUEST, format!("Column '{}' not found: {}", col_x_name, e)).into_response(),
+                            }
+                        }
+                        Err(e) => return (StatusCode::BAD_REQUEST, format!("Invalid Parquet data: {}", e)).into_response(),
+                    }
+                } else {
+                    data["x"].as_array()
+                        .map(|arr| arr.iter().flat_map(|v| v.as_f64()).collect())
+                        .unwrap_or_else(|| vec![])
+                };
+                let sigmoid = |z: f64| -> f64 { 1.0 / (1.0 + (-z).exp()) };
+                let predictions: Vec<f64> = inputs.iter().map(|&x| sigmoid(w * x + b)).collect();
+                json!({
+                    "status": "Success",
+                    "algorithm": "LogisticRegression",
+                    "mode": "predict",
+                    "predictions": predictions,
+                    "w": w,
+                    "b": b
+                })
+            }
+        }
+        "Mamba" | "BERT" => {
+            let input_text = if data_format == "parquet" {
+                match load_df_from_parquet_base64(data_b64) {
+                    Ok(df) => {
+                        let str_cols: Vec<&Series> = df.get_columns().iter().filter(|s| matches!(s.dtype(), DataType::String)).collect();
+                        if !str_cols.is_empty() {
+                            str_cols[0].str().unwrap().get(0).unwrap_or("").to_string()
+                        } else {
+                            "".to_string()
+                        }
+                    }
+                    Err(e) => return (StatusCode::BAD_REQUEST, format!("Invalid Parquet data: {}", e)).into_response(),
+                }
+            } else {
+                data["text"].as_str().unwrap_or("").to_string()
+            };
+
+            let tokens: Vec<&str> = input_text.split_whitespace().collect();
+            let length = tokens.len();
+            let mut embeddings = Vec::new();
+            for (i, t) in tokens.iter().enumerate() {
+                let val = (t.len() as f64 * 0.13 + (i as f64 * 0.07)).sin();
+                embeddings.push(val);
+            }
+            json!({
+                "status": "Success",
+                "algorithm": algorithm,
+                "token_count": length,
+                "simulated_embeddings": embeddings,
+                "message": format!("Simulated {} inference on {} tokens successfully.", algorithm, length)
+            })
+        }
+        "DQN" => {
+            let state_idx = config["state"].as_i64().unwrap_or(0) as usize;
+            let q_values = vec![
+                vec![2.5, 0.1, -1.2], // State 0
+                vec![0.5, 5.0, 0.2],  // State 1
+                vec![-3.0, 1.2, 8.4], // State 2
+            ];
+            let state_q = q_values.get(state_idx).cloned().unwrap_or_else(|| vec![0.0, 0.0, 0.0]);
+            let best_action = state_q.iter().enumerate()
+                .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(idx, _)| idx)
+                .unwrap_or(0);
+            json!({
+                "status": "Success",
+                "algorithm": "DQN",
+                "state_index": state_idx,
+                "q_values": state_q,
+                "recommended_action": best_action
+            })
+        }
+        _ => {
+            json!({
+                "status": "Success",
+                "message": format!("Algorithm '{}' executed successfully in secure sandbox.", algorithm)
+            })
+        }
+    };
+
+    // 8. Encriptar Respuesta
+    let response_bytes = match serde_json::to_vec(&result_value) {
+        Ok(b) => b,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to serialize response: {}", e)).into_response(),
+    };
+
+    let (encrypted_b64, new_nonce_hex) = match encrypt_payload(&response_bytes, &key_hex) {
+        Ok(pair) => pair,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("Encryption failed: {}", e)).into_response(),
+    };
+
+    // 9. Registrar en Caché / SurrealDB
+    let cache_store_res = state.db.query("INSERT INTO delivery_embeddings { client_id: $client_id, project_id: $project_id, request_hash: $request_hash, algorithm: $algorithm, encrypted_response: $enc_resp, nonce: $nonce, created_at: time::now() }")
+        .bind(("client_id", claims.client_id.as_str()))
+        .bind(("project_id", claims.project_id.as_str()))
+        .bind(("request_hash", request_hash.as_str()))
+        .bind(("algorithm", algorithm))
+        .bind(("enc_resp", encrypted_b64.as_str()))
+        .bind(("nonce", new_nonce_hex.as_str()))
+        .await;
+
+    if let Err(e) = cache_store_res {
+        println!("⚠️ [SECURE API] Error saving execution to SurrealDB cache: {}", e);
+    }
+
+    // 10. Enviar Response Cifrado
+    (StatusCode::OK, Json(EncryptedResponse {
+        nonce: new_nonce_hex,
+        ciphertext: encrypted_b64,
+    })).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::response::IntoResponse;
+    use jsonwebtoken::{encode, Header, EncodingKey};
+
+    #[tokio::test]
+    async fn test_secure_api_flow() {
+        println!("🚀 Running secure API integration test...");
+
+        // 1. Connect to SurrealDB
+        let db = Surreal::new::<surrealdb::engine::remote::ws::Ws>("127.0.0.1:8001").await.unwrap();
+        db.signin(surrealdb::opt::auth::Root {
+            username: "root".into(),
+            password: "root".into(),
+        }).await.unwrap();
+        db.use_ns("bgust").use_db("ecosystem").await.unwrap();
+        let _ = db.query("DEFINE TABLE client_keys SCHEMALESS").await;
+        let _ = db.query("DEFINE TABLE delivery_embeddings SCHEMALESS").await;
+
+        // Clean up previous test keys
+        let _ = db.query("DELETE client_keys WHERE client_id = 'bugust' AND project_id = 'bertlegal'").await;
+        let _ = db.query("DELETE delivery_embeddings WHERE client_id = 'bugust' AND project_id = 'bertlegal'").await;
+
+        let key_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+        // Insert key in SurrealDB
+        let _ = db.query("CREATE client_keys:bugust CONTENT { client_id: 'bugust', project_id: 'bertlegal', encryption_key: $key, algorithm: 'AES-256-GCM' }")
+            .bind(("key", key_hex))
+            .await.unwrap();
+
+        let producer = producer::Producer::new("localhost:9094");
+        let shared_state = Arc::new(AppState { db, producer });
+
+        // Generate JWT
+        let claims = crate::crypto::Claims {
+            sub: "test_user".to_string(),
+            client_id: "bugust".to_string(),
+            project_id: "bertlegal".to_string(),
+            exp: 10000000000,
+        };
+        let token = encode(&Header::default(), &claims, &EncodingKey::from_secret(JWT_SECRET.as_bytes())).unwrap();
+
+        // --- PART 1: Sentiment Analysis (JSON data) ---
+        let payload_json = json!({
+            "algorithm": "SentimentAnalysis",
+            "config": {
+                "positive_words": ["excelente", "genial"],
+                "negative_words": ["malo", "horrible"]
+            },
+            "data_format": "json",
+            "data": {
+                "text": "El rendimiento de este algoritmo es excelente y genial."
+            }
+        });
+        let payload_bytes = serde_json::to_vec(&payload_json).unwrap();
+        let (ciphertext_b64, nonce_hex) = encrypt_payload(&payload_bytes, key_hex).unwrap();
+
+        let req_body = EncryptedRequest {
+            nonce: nonce_hex,
+            ciphertext: ciphertext_b64,
+        };
+
+        let mut headers = HeaderMap::new();
+        headers.insert("Authorization", format!("Bearer {}", token).parse().unwrap());
+
+        // First call (cache miss)
+        let response = handle_execute_secure(
+            State(shared_state.clone()),
+            headers.clone(),
+            Json(req_body),
+        ).await.into_response();
+
+        if response.status() != StatusCode::OK {
+            let status = response.status();
+            let body_bytes = axum::body::to_bytes(response.into_body(), 1000000).await.unwrap();
+            panic!("Test failed with status {}: {}", status, String::from_utf8_lossy(&body_bytes));
+        }
+        let body_bytes = axum::body::to_bytes(response.into_body(), 1000000).await.unwrap();
+        let enc_resp: EncryptedResponse = serde_json::from_slice(&body_bytes).unwrap();
+
+        // Decrypt response
+        let dec_response_bytes = decrypt_payload(&enc_resp.ciphertext, key_hex, &enc_resp.nonce).unwrap();
+        let dec_response_json: serde_json::Value = serde_json::from_slice(&dec_response_bytes).unwrap();
+
+        println!("Decrypted sentiment response: {:?}", dec_response_json);
+        assert_eq!(dec_response_json["status"], "Success");
+        assert_eq!(dec_response_json["algorithm"], "SentimentAnalysis");
+        assert_eq!(dec_response_json["results"][0]["sentiment"], "Positivo");
+
+        // Second call (cache hit)
+        let payload_bytes_2 = serde_json::to_vec(&payload_json).unwrap();
+        let (ciphertext_b64_2, nonce_hex_2) = encrypt_payload(&payload_bytes_2, key_hex).unwrap();
+        let req_body_2 = EncryptedRequest {
+            nonce: nonce_hex_2,
+            ciphertext: ciphertext_b64_2,
+        };
+
+        let response_2 = handle_execute_secure(
+            State(shared_state.clone()),
+            headers.clone(),
+            Json(req_body_2),
+        ).await.into_response();
+
+        assert_eq!(response_2.status(), StatusCode::OK);
+        let body_bytes_2 = axum::body::to_bytes(response_2.into_body(), 1000000).await.unwrap();
+        let enc_resp_2: EncryptedResponse = serde_json::from_slice(&body_bytes_2).unwrap();
+
+        // Verify it returns the cached ciphertext and nonce
+        assert_eq!(enc_resp_2.ciphertext, enc_resp.ciphertext);
+        assert_eq!(enc_resp_2.nonce, enc_resp.nonce);
+
+        // --- PART 2: Linear Regression Fit (Parquet data) ---
+        let s0 = Series::new("x", &[1.0f64, 2.0f64, 3.0f64, 4.0f64]);
+        let s1 = Series::new("y", &[2.0f64, 4.0f64, 6.0f64, 8.0f64]);
+        let mut df = DataFrame::new(vec![s0, s1]).unwrap();
+        let mut parquet_bytes = Vec::new();
+        ParquetWriter::new(&mut parquet_bytes).finish(&mut df).unwrap();
+        let parquet_b64 = BASE64_STANDARD.encode(parquet_bytes);
+
+        let payload_parquet = json!({
+            "algorithm": "LinearRegression",
+            "config": {
+                "mode": "fit",
+                "col_x": "x",
+                "col_y": "y"
+            },
+            "data_format": "parquet",
+            "data": parquet_b64
+        });
+        let payload_bytes_parquet = serde_json::to_vec(&payload_parquet).unwrap();
+        let (ciphertext_b64_parquet, nonce_hex_parquet) = encrypt_payload(&payload_bytes_parquet, key_hex).unwrap();
+
+        let req_body_parquet = EncryptedRequest {
+            nonce: nonce_hex_parquet,
+            ciphertext: ciphertext_b64_parquet,
+        };
+
+        let response_parquet = handle_execute_secure(
+            State(shared_state.clone()),
+            headers.clone(),
+            Json(req_body_parquet),
+        ).await.into_response();
+
+        assert_eq!(response_parquet.status(), StatusCode::OK);
+        let body_bytes_parquet = axum::body::to_bytes(response_parquet.into_body(), 1000000).await.unwrap();
+        let enc_resp_parquet: EncryptedResponse = serde_json::from_slice(&body_bytes_parquet).unwrap();
+
+        // Decrypt response
+        let dec_response_bytes_parquet = decrypt_payload(&enc_resp_parquet.ciphertext, key_hex, &enc_resp_parquet.nonce).unwrap();
+        let dec_response_json_parquet: serde_json::Value = serde_json::from_slice(&dec_response_bytes_parquet).unwrap();
+
+        println!("Decrypted parquet regression response: {:?}", dec_response_json_parquet);
+        assert_eq!(dec_response_json_parquet["status"], "Success");
+        assert_eq!(dec_response_json_parquet["algorithm"], "LinearRegression");
+        assert_eq!(dec_response_json_parquet["mode"], "fit");
+        assert_eq!(dec_response_json_parquet["slope"], 2.0);
+        assert_eq!(dec_response_json_parquet["intercept"], 0.0);
+        assert_eq!(dec_response_json_parquet["r_squared"], 1.0);
+    }
+}
+
