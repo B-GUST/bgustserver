@@ -38,12 +38,10 @@ async fn main() {
     let surreal_ns = bgust_common::config::surreal_namespace();
     let surreal_db = bgust_common::config::surreal_database();
     let redpanda_endpoint = bgust_common::config::redpanda_endpoint();
-    let aes_key = bgust_common::config::aes_encryption_key();
-
     let db = Surreal::new::<surrealdb::engine::remote::ws::Ws>(&surreal_endpoint).await.unwrap();
     db.signin(surrealdb::opt::auth::Root {
-        username: &surreal_user,
-        password: &surreal_pass,
+        username: surreal_user.clone(),
+        password: surreal_pass.clone(),
     }).await.unwrap();
     db.use_ns(&surreal_ns).use_db(&surreal_db).await.unwrap();
     let _ = db.query("DEFINE TABLE client_keys SCHEMALESS").await;
