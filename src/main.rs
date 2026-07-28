@@ -6,6 +6,7 @@ use axum::{
     routing::{get, post},
     Json, Router, extract::State, http::StatusCode, response::IntoResponse
 };
+use utoipa::OpenApi;
 use axum::http::HeaderMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -62,7 +63,11 @@ async fn main() {
     });
 
     // 3. Build Axum Router
+    let swagger = utoipa_swagger_ui::SwaggerUi::new("/docs")
+        .url("/api/openapi.json", ApiDoc::openapi());
+
     let app = Router::new()
+        .merge(swagger)
         .route("/", get(|| async { "BGUST Secure API Gateway" }))
         .route("/crawl", post(handle_crawl))
         .route("/api/v1/execute", post(handle_execute_secure))
@@ -74,11 +79,21 @@ async fn main() {
     axum::serve(listener, app).await.unwrap();
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, utoipa::ToSchema)]
 struct CrawlRequest {
     url: String,
 }
 
+#[utoipa::path(
+    post,
+    path = "/crawl",
+    request_body = CrawlRequest,
+    responses(
+        (status = 200, description = "Crawl task queued successfully", body = String),
+        (status = 500, description = "Internal server error", body = bgust_common::types::ApiError),
+    ),
+    tag = "Crawl",
+)]
 async fn handle_crawl(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<CrawlRequest>,
@@ -91,13 +106,13 @@ async fn handle_crawl(
 // Estructuras de Petición / Respuesta Cifrada
 // ==========================================
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, utoipa::ToSchema)]
 struct EncryptedRequest {
     nonce: String,
     ciphertext: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, utoipa::ToSchema)]
 struct EncryptedResponse {
     nonce: String,
     ciphertext: String,
@@ -133,6 +148,21 @@ fn load_df_from_parquet_base64(b64_data: &str) -> anyhow::Result<DataFrame> {
     Ok(df)
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/execute",
+    request_body = EncryptedRequest,
+    responses(
+        (status = 200, description = "Encrypted inference result", body = EncryptedResponse),
+        (status = 400, description = "Bad request (decryption or parsing failed)", body = bgust_common::types::ApiError),
+        (status = 401, description = "Unauthorized (missing or invalid JWT)", body = bgust_common::types::ApiError),
+        (status = 500, description = "Internal server error", body = bgust_common::types::ApiError),
+    ),
+    security(
+        ("bearer_auth" = [])
+    ),
+    tag = "Inference",
+)]
 async fn handle_execute_secure(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -644,6 +674,37 @@ async fn handle_execute_secure(
         ciphertext: encrypted_b64,
     })).into_response()
 }
+
+#[derive(OpenApi)]
+#[openapi(
+    paths(
+        handle_crawl,
+        handle_execute_secure,
+    ),
+    components(
+        schemas(
+            CrawlRequest,
+            EncryptedRequest,
+            EncryptedResponse,
+            bgust_common::types::ApiError,
+            bgust_common::types::HealthResponse,
+        )
+    ),
+    info(
+        title = "bgustserver — Secure Delivery API",
+        description = "Encrypted inference gateway for the bgustecosystem. Provides AES-256-GCM encrypted execution of ML algorithms with JWT authentication and SurrealDB-backed caching.",
+        version = "0.2.0",
+        contact(name = "B-GUST", email = "augustbenitogroup@gmail.com", url = "https://bgustops.com")
+    ),
+    servers(
+        (url = "http://localhost:3000", description = "Local development"),
+    ),
+    tags(
+        (name = "Crawl", description = "Web crawling task management"),
+        (name = "Inference", description = "Encrypted ML inference execution"),
+    ),
+)]
+struct ApiDoc;
 
 #[cfg(test)]
 mod tests {

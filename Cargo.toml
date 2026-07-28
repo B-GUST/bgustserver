@@ -15,6 +15,8 @@ anyhow = "1.0"
 dioxus = { version = "0.5", features = ["fullstack"] }
 bgustcrawler = { path = "../bgustcrawler" }
 bgust-common = { path = "../bgust-common" }
+utoipa = { version = "4", features = ["axum_extras", "uuid", "chrono"] }
+utoipa-swagger-ui = { version = "7", features = ["axum"] }
 petgraph = { version = "0.8.3", features = ["serde"] }
 uuid = { version = "1.23.1", features = ["v4", "serde"] }
 rdkafka = { version = "0.39.0", features = ["cmake-build"] }
