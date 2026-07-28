@@ -20,11 +20,11 @@ use polars::prelude::*;
 use std::io::Cursor;
 use base64::{prelude::BASE64_STANDARD, Engine};
 
-const JWT_SECRET: &str = "secret_clave_secreta_jwt_bgust_forge_2026";
-
 struct AppState {
     db: Surreal<Client>,
     producer: producer::Producer,
+    jwt_secret: String,
+    aes_key: String,
 }
 
 #[tokio::main]
@@ -32,20 +32,36 @@ async fn main() {
     println!("🚀 BGUST Server - Secure Delivery API starting...");
 
     // 1. Connect to SurrealDB
-    let db = Surreal::new::<surrealdb::engine::remote::ws::Ws>("127.0.0.1:8001").await.unwrap();
+    let surreal_endpoint = bgust_common::config::surreal_endpoint();
+    let surreal_user = bgust_common::config::surreal_user();
+    let surreal_pass = bgust_common::config::surreal_pass();
+    let surreal_ns = bgust_common::config::surreal_namespace();
+    let surreal_db = bgust_common::config::surreal_database();
+    let redpanda_endpoint = bgust_common::config::redpanda_endpoint();
+    let aes_key = bgust_common::config::aes_encryption_key();
+
+    let db = Surreal::new::<surrealdb::engine::remote::ws::Ws>(&surreal_endpoint).await.unwrap();
     db.signin(surrealdb::opt::auth::Root {
-        username: "root".into(),
-        password: "root".into(),
+        username: &surreal_user,
+        password: &surreal_pass,
     }).await.unwrap();
-    db.use_ns("bgust").use_db("ecosystem").await.unwrap();
+    db.use_ns(&surreal_ns).use_db(&surreal_db).await.unwrap();
     let _ = db.query("DEFINE TABLE client_keys SCHEMALESS").await;
     let _ = db.query("DEFINE TABLE delivery_embeddings SCHEMALESS").await;
     println!("🏛️ Connected to SurrealDB.");
 
     // 2. Connect to Redpanda
-    let producer = producer::Producer::new("localhost:9094");
+    let producer = producer::Producer::new(&redpanda_endpoint);
 
-    let shared_state = Arc::new(AppState { db, producer });
+    let jwt_secret = bgust_common::auth::jwt_secret();
+    let aes_key = bgust_common::config::aes_encryption_key();
+
+    let shared_state = Arc::new(AppState {
+        db,
+        producer,
+        jwt_secret,
+        aes_key,
+    });
 
     // 3. Build Axum Router
     let app = Router::new()
@@ -135,7 +151,7 @@ async fn handle_execute_secure(
     }
     let token = &auth_header[7..];
 
-    let claims = match validate_jwt(token, JWT_SECRET) {
+    let claims = match validate_jwt(token, &state.jwt_secret) {
         Ok(c) => c,
         Err(e) => return (StatusCode::UNAUTHORIZED, format!("Unauthorized JWT: {}", e)).into_response(),
     };
@@ -156,12 +172,12 @@ async fn handle_execute_secure(
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("Database fetch error: {}", e)).into_response(),
     };
 
-    // Clave de respaldo de 32 bytes en hex (64 caracteres) si no está configurada para pruebas rápidas
+    // Clave de respaldo desde variable de entorno si no está en DB
     let key_hex = match record {
-        Some(v) => v["encryption_key"].as_str().unwrap_or("0000000000000000000000000000000000000000000000000000000000000000").to_string(),
+        Some(v) => v["encryption_key"].as_str().unwrap_or(&state.aes_key).to_string(),
         None => {
-            println!("⚠️ [SECURE API] No key found for client. Using test-only zero key.");
-            "0000000000000000000000000000000000000000000000000000000000000000".to_string()
+            println!("⚠️ [SECURE API] No key found for client in database. Using AES_ENCRYPTION_KEY from environment.");
+            state.aes_key.clone()
         }
     };
 
@@ -641,11 +657,18 @@ mod tests {
     async fn test_secure_api_flow() {
         println!("🚀 Running secure API integration test...");
 
+        let test_jwt_secret = std::env::var("JWT_SECRET").unwrap_or_else(|_| "test_jwt_secret_bgust_2026_for_tests_only".to_string());
+        let test_aes_key = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+
         // 1. Connect to SurrealDB
-        let db = Surreal::new::<surrealdb::engine::remote::ws::Ws>("127.0.0.1:8001").await.unwrap();
+        let surreal_endpoint = bgust_common::config::env_or("SURREALDB_ENDPOINT", "127.0.0.1:8001");
+        let surreal_user = bgust_common::config::env_or("SURREALDB_USER", "root");
+        let surreal_pass = bgust_common::config::env_or("SURREALDB_PASS", "root");
+
+        let db = Surreal::new::<surrealdb::engine::remote::ws::Ws>(&surreal_endpoint).await.unwrap();
         db.signin(surrealdb::opt::auth::Root {
-            username: "root".into(),
-            password: "root".into(),
+            username: &surreal_user,
+            password: &surreal_pass,
         }).await.unwrap();
         db.use_ns("bgust").use_db("ecosystem").await.unwrap();
         let _ = db.query("DEFINE TABLE client_keys SCHEMALESS").await;
@@ -655,14 +678,19 @@ mod tests {
         let _ = db.query("DELETE client_keys WHERE client_id = 'bugust' AND project_id = 'bertlegal'").await;
         let _ = db.query("DELETE delivery_embeddings WHERE client_id = 'bugust' AND project_id = 'bertlegal'").await;
 
-        let key_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+        let key_hex = test_aes_key;
         // Insert key in SurrealDB
         let _ = db.query("CREATE client_keys:bugust CONTENT { client_id: 'bugust', project_id: 'bertlegal', encryption_key: $key, algorithm: 'AES-256-GCM' }")
             .bind(("key", key_hex))
             .await.unwrap();
 
-        let producer = producer::Producer::new("localhost:9094");
-        let shared_state = Arc::new(AppState { db, producer });
+        let producer = producer::Producer::new(&bgust_common::config::env_or("REDPANDA_ENDPOINT", "localhost:9094"));
+        let shared_state = Arc::new(AppState {
+            db,
+            producer,
+            jwt_secret: test_jwt_secret.clone(),
+            aes_key: test_aes_key.to_string(),
+        });
 
         // Generate JWT
         let claims = crate::crypto::Claims {
@@ -671,7 +699,7 @@ mod tests {
             project_id: "bertlegal".to_string(),
             exp: 10000000000,
         };
-        let token = encode(&Header::default(), &claims, &EncodingKey::from_secret(JWT_SECRET.as_bytes())).unwrap();
+        let token = encode(&Header::default(), &claims, &EncodingKey::from_secret(test_jwt_secret.as_bytes())).unwrap();
 
         // --- PART 1: Sentiment Analysis (JSON data) ---
         let payload_json = json!({
