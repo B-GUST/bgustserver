@@ -11,6 +11,12 @@ node_modules/
 *.tmp
 *.db
 
+# Secrets and credentials
+secrets/
+*.pem
+*.key
+credentials
+
 # AI & Context memories
 .GCC/
 **/.GCC/
@@ -20,6 +26,13 @@ gcc/
 **/.antigravitycli/
 .gemini/
 **/.gemini/
+.claude/
+**/.claude/
+.agents/
+**/.agents/
+AGENTS.md
+CLAUDE.md
+GEMINI.md
 
 # Ignore models binaries
 models/
