@@ -1,9 +1,12 @@
 mod orchestrator;
 mod producer;
 mod crypto;
+mod projects;
+mod simulate;
+mod dag;
 
 use axum::{
-    routing::{get, post},
+    routing::{get, post, put, delete},
     Json, Router, extract::State, http::StatusCode, response::IntoResponse
 };
 use utoipa::OpenApi;
@@ -47,6 +50,10 @@ async fn main() {
     db.use_ns(&surreal_ns).use_db(&surreal_db).await.unwrap();
     let _ = db.query("DEFINE TABLE client_keys SCHEMALESS").await;
     let _ = db.query("DEFINE TABLE delivery_embeddings SCHEMALESS").await;
+    let _ = db.query("DEFINE TABLE projects SCHEMALESS").await;
+    let _ = db.query("DEFINE TABLE dag_definitions SCHEMALESS").await;
+    let _ = db.query("DEFINE TABLE dag_nodes SCHEMALESS").await;
+    let _ = db.query("DEFINE TABLE dag_edges SCHEMALESS").await;
     println!("🏛️ Connected to SurrealDB.");
 
     // 2. Connect to Redpanda
@@ -71,6 +78,13 @@ async fn main() {
         .route("/", get(|| async { "BGUST Secure API Gateway" }))
         .route("/crawl", post(handle_crawl))
         .route("/api/v1/execute", post(handle_execute_secure))
+        .route("/api/v1/projects", get(projects::list_projects).post(projects::create_project))
+        .route("/api/v1/projects/{id}", get(projects::get_project).put(projects::update_project).delete(projects::delete_project))
+        .route("/api/v1/simulate/montecarlo", post(simulate::handle_monte_carlo))
+        .route("/api/v1/dag/definitions", post(dag::create_dag).get(dag::list_dags))
+        .route("/api/v1/dag/nodes", post(dag::create_dag_node))
+        .route("/api/v1/dag/edges", post(dag::create_dag_edge))
+        .route("/api/v1/dag/{dag_id}/graph", get(dag::get_dag_graph))
         .with_state(shared_state);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], 3000));
@@ -680,6 +694,17 @@ async fn handle_execute_secure(
     paths(
         handle_crawl,
         handle_execute_secure,
+        projects::list_projects,
+        projects::create_project,
+        projects::get_project,
+        projects::update_project,
+        projects::delete_project,
+        simulate::handle_monte_carlo,
+        dag::create_dag,
+        dag::list_dags,
+        dag::create_dag_node,
+        dag::create_dag_edge,
+        dag::get_dag_graph,
     ),
     components(
         schemas(
@@ -688,12 +713,18 @@ async fn handle_execute_secure(
             EncryptedResponse,
             bgust_common::types::ApiError,
             bgust_common::types::HealthResponse,
+            projects::Project,
+            simulate::MonteCarloRequest,
+            simulate::MonteCarloResponse,
+            dag::DagDefinition,
+            dag::DagNode,
+            dag::DagEdge,
         )
     ),
     info(
         title = "bgustserver — Secure Delivery API",
-        description = "Encrypted inference gateway for the bgustecosystem. Provides AES-256-GCM encrypted execution of ML algorithms with JWT authentication and SurrealDB-backed caching.",
-        version = "0.2.0",
+        description = "Encrypted inference gateway for the bgustecosystem. Provides AES-256-GCM encrypted execution of ML algorithms with JWT authentication, project management, Monte Carlo simulation, and SurrealDB-backed DAG workflows.",
+        version = "0.3.0",
         contact(name = "B-GUST", email = "augustbenitogroup@gmail.com", url = "https://bgustops.com")
     ),
     servers(
@@ -702,6 +733,9 @@ async fn handle_execute_secure(
     tags(
         (name = "Crawl", description = "Web crawling task management"),
         (name = "Inference", description = "Encrypted ML inference execution"),
+        (name = "Projects", description = "Project CRUD management"),
+        (name = "Simulation", description = "Monte Carlo simulation"),
+        (name = "DAG", description = "DAG workflow definitions and execution"),
     ),
 )]
 struct ApiDoc;
