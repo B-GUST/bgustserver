@@ -4,6 +4,7 @@ mod crypto;
 mod projects;
 mod simulate;
 mod dag;
+mod connectors;
 
 use axum::{
     routing::{get, post, put, delete},
@@ -85,6 +86,9 @@ async fn main() {
         .route("/api/v1/dag/nodes", post(dag::create_dag_node))
         .route("/api/v1/dag/edges", post(dag::create_dag_edge))
         .route("/api/v1/dag/{dag_id}/graph", get(dag::get_dag_graph))
+        .route("/api/v1/connectors", get(connectors::list_connectors))
+        .route("/api/v1/connectors/health", get(connectors::health_connectors))
+        .route("/api/v1/connectors/{name}/invoke", post(connectors::invoke_connector))
         .with_state(shared_state);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], 3000));
@@ -705,6 +709,9 @@ async fn handle_execute_secure(
         dag::create_dag_node,
         dag::create_dag_edge,
         dag::get_dag_graph,
+        connectors::list_connectors,
+        connectors::health_connectors,
+        connectors::invoke_connector,
     ),
     components(
         schemas(
@@ -719,12 +726,15 @@ async fn handle_execute_secure(
             dag::DagDefinition,
             dag::DagNode,
             dag::DagEdge,
+            connectors::Connector,
+            connectors::ConnectorCatalog,
+            connectors::HealthCheckResult,
         )
     ),
     info(
         title = "bgustserver — Secure Delivery API",
-        description = "Encrypted inference gateway for the bgustecosystem. Provides AES-256-GCM encrypted execution of ML algorithms with JWT authentication, project management, Monte Carlo simulation, and SurrealDB-backed DAG workflows.",
-        version = "0.3.0",
+        description = "Encrypted inference gateway for the bgustecosystem. Provides AES-256-GCM encrypted execution of ML algorithms with JWT authentication, project management, Monte Carlo simulation, SurrealDB-backed DAG workflows, and an ecosystem connectors catalogue (Fase 5).",
+        version = "0.4.0",
         contact(name = "B-GUST", email = "augustbenitogroup@gmail.com", url = "https://bgustops.com")
     ),
     servers(
@@ -736,6 +746,7 @@ async fn handle_execute_secure(
         (name = "Projects", description = "Project CRUD management"),
         (name = "Simulation", description = "Monte Carlo simulation"),
         (name = "DAG", description = "DAG workflow definitions and execution"),
+        (name = "Connectors", description = "Ecosystem microservice connectors"),
     ),
 )]
 struct ApiDoc;
@@ -760,8 +771,8 @@ mod tests {
 
         let db = Surreal::new::<surrealdb::engine::remote::ws::Ws>(&surreal_endpoint).await.unwrap();
         db.signin(surrealdb::opt::auth::Root {
-            username: &surreal_user,
-            password: &surreal_pass,
+            username: surreal_user.clone(),
+            password: surreal_pass.clone(),
         }).await.unwrap();
         db.use_ns("bgust").use_db("ecosystem").await.unwrap();
         let _ = db.query("DEFINE TABLE client_keys SCHEMALESS").await;
