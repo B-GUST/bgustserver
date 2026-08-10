@@ -59,8 +59,8 @@ fn default_connectors() -> Vec<Connector> {
         },
         Connector {
             name: "bgustsimulator".into(),
-            base_url: "http://127.0.0.1:5001".into(),
-            health_path: "/health".into(),
+            base_url: "http://127.0.0.1:8002".into(),
+            health_path: "/docs".into(),
             openapi_path: "/api/openapi.json".into(),
             description: "Simulation & Diagnostic — Monte Carlo, Nash, binarization prediction".into(),
             tags: vec!["simulator".into(), "diagnostic".into(), "monte-carlo".into()],
@@ -78,7 +78,7 @@ fn default_connectors() -> Vec<Connector> {
         Connector {
             name: "bgustscraper".into(),
             base_url: "http://127.0.0.1:5002".into(),
-            health_path: "/health".into(),
+            health_path: "/docs".into(),
             openapi_path: "/api/openapi.json".into(),
             description: "Triple-engine web scraper (Markdown + Proxy + Stealth)".into(),
             tags: vec!["scraper".into(), "crawler".into()],
@@ -96,6 +96,41 @@ fn default_connectors() -> Vec<Connector> {
     ]
 }
 
+/// Build the catalog from the live registry, falling back to the static list
+/// when the registry is empty or unavailable.
+fn catalog_from_registry(registry: &bgust_common::registry::RegistryStore) -> Vec<Connector> {
+    let fallback = default_connectors();
+    match registry.list() {
+        Ok(regs) if !regs.is_empty() => regs
+            .into_iter()
+            .map(|r| {
+                let health_path = if r.health_path.is_empty() { "/".to_string() } else { r.health_path };
+                let openapi_path = if r.openapi_path.is_empty() { "".to_string() } else { r.openapi_path };
+                Connector {
+                    name: r.name,
+                    base_url: r.base_url,
+                    health_path,
+                    openapi_path,
+                    description: r.description,
+                    tags: r.tags,
+                    enabled: true,
+                }
+            })
+            .collect(),
+        _ => fallback,
+    }
+}
+
+/// Per-connector invocation endpoint (defaults to the health path).
+fn invoke_target(connector: &Connector) -> String {
+    match connector.name.as_str() {
+        "bgustflow" => "/v1/threads".to_string(),
+        "bgustsimulator" => "/api/v1/simulate".to_string(),
+        "bgustscraper" => "/api/cache".to_string(),
+        _ => connector.health_path.clone(),
+    }
+}
+
 #[utoipa::path(
     get,
     path = "/api/v1/connectors",
@@ -105,10 +140,10 @@ fn default_connectors() -> Vec<Connector> {
     tag = "Connectors"
 )]
 pub async fn list_connectors(
-    State(_state): State<Arc<AppState>>,
+    State(state): State<Arc<AppState>>,
 ) -> Json<ConnectorCatalog> {
     Json(ConnectorCatalog {
-        connectors: default_connectors(),
+        connectors: catalog_from_registry(&state.registry),
         policy: serde_json::json!({
             "local_only": true,
             "all_connections_localhost": true,
@@ -127,9 +162,9 @@ pub async fn list_connectors(
     tag = "Connectors"
 )]
 pub async fn health_connectors(
-    State(_state): State<Arc<AppState>>,
+    State(state): State<Arc<AppState>>,
 ) -> Json<Vec<HealthCheckResult>> {
-    let connectors = default_connectors();
+    let connectors = catalog_from_registry(&state.registry);
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(2))
         .build()
@@ -137,6 +172,9 @@ pub async fn health_connectors(
 
     let mut results = Vec::new();
     for c in connectors {
+        if !c.enabled {
+            continue;
+        }
         let url = format!("{}{}", c.base_url, c.health_path);
         let start = std::time::Instant::now();
         match client.get(&url).send().await {
@@ -181,14 +219,14 @@ pub async fn health_connectors(
     tag = "Connectors"
 )]
 pub async fn invoke_connector(
-    State(_state): State<Arc<AppState>>,
+    State(state): State<Arc<AppState>>,
     axum::extract::Path(name): axum::extract::Path<String>,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, StatusCode> {
-    let connectors = default_connectors();
+    let connectors = catalog_from_registry(&state.registry);
     let target = connectors.iter().find(|c| c.name == name && c.enabled).ok_or(StatusCode::NOT_FOUND)?;
 
-    let url = format!("{}{}", target.base_url, target.health_path);
+    let url = format!("{}{}", target.base_url, invoke_target(target));
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(5))
         .build()
