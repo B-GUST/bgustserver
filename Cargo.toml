@@ -13,7 +13,6 @@ tower-http = { version = "0.5", features = ["fs", "cors", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1.0"
-dioxus = { version = "0.5", features = ["fullstack"] }
 bgustcrawler = { path = "../bgustcrawler" }
 bgust-common = { path = "../bgust-common" }
 utoipa = { version = "4", features = ["axum_extras", "uuid", "chrono"] }

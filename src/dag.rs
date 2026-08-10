@@ -49,7 +49,8 @@ pub async fn create_dag(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<DagDefinition>,
 ) -> Result<Json<Value>, StatusCode> {
-    let _: Vec<Value> = state.db.query("CREATE dag_definitions CONTENT { name: $name, client_id: $client_id, description: $description, created_at: time::now() }")
+    let db = state.db().map_err(|e| e)?;
+    let _: Vec<Value> = db.query("CREATE dag_definitions CONTENT { name: $name, client_id: $client_id, description: $description, created_at: time::now() }")
         .bind(("name", payload.name.as_str()))
         .bind(("client_id", payload.client_id.as_str()))
         .bind(("description", payload.description.as_deref().unwrap_or("")))
@@ -72,7 +73,8 @@ pub async fn create_dag(
 pub async fn list_dags(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Value>, StatusCode> {
-    let results: Vec<Value> = state.db.query("SELECT * FROM dag_definitions ORDER BY created_at DESC")
+    let db = state.db().map_err(|e| e)?;
+    let results: Vec<Value> = db.query("SELECT * FROM dag_definitions ORDER BY created_at DESC")
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .take(0)
@@ -95,7 +97,8 @@ pub async fn create_dag_node(
     Json(payload): Json<DagNode>,
 ) -> Result<Json<Value>, StatusCode> {
     let config_str = serde_json::to_string(&payload.config).unwrap_or_default();
-    let _: Vec<Value> = state.db.query("CREATE dag_nodes CONTENT { dag_id: $dag_id, name: $name, node_type: $node_type, config: $config }")
+    let db = state.db().map_err(|e| e)?;
+    let _: Vec<Value> = db.query("CREATE dag_nodes CONTENT { dag_id: $dag_id, name: $name, node_type: $node_type, config: $config }")
         .bind(("dag_id", payload.dag_id.as_str()))
         .bind(("name", payload.name.as_str()))
         .bind(("node_type", payload.node_type.as_str()))
@@ -121,7 +124,8 @@ pub async fn create_dag_edge(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<DagEdge>,
 ) -> Result<Json<Value>, StatusCode> {
-    let _: Vec<Value> = state.db.query("CREATE dag_edges CONTENT { dag_id: $dag_id, from_node: $from_node, to_node: $to_node }")
+    let db = state.db().map_err(|e| e)?;
+    let _: Vec<Value> = db.query("CREATE dag_edges CONTENT { dag_id: $dag_id, from_node: $from_node, to_node: $to_node }")
         .bind(("dag_id", payload.dag_id.as_str()))
         .bind(("from_node", payload.from_node.as_str()))
         .bind(("to_node", payload.to_node.as_str()))
@@ -148,14 +152,15 @@ pub async fn get_dag_graph(
     State(state): State<Arc<AppState>>,
     Path(dag_id): Path<String>,
 ) -> Result<Json<Value>, StatusCode> {
-    let nodes: Vec<Value> = state.db.query("SELECT * FROM dag_nodes WHERE dag_id = $dag_id")
+    let db = state.db().map_err(|e| e)?;
+    let nodes: Vec<Value> = db.query("SELECT * FROM dag_nodes WHERE dag_id = $dag_id")
         .bind(("dag_id", dag_id.as_str()))
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .take(0)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let edges: Vec<Value> = state.db.query("SELECT * FROM dag_edges WHERE dag_id = $dag_id")
+    let edges: Vec<Value> = db.query("SELECT * FROM dag_edges WHERE dag_id = $dag_id")
         .bind(("dag_id", dag_id.as_str()))
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?

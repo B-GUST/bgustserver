@@ -16,7 +16,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use surrealdb::engine::remote::ws::Client;
+use surrealdb::engine::remote::http::Client;
 use surrealdb::Surreal;
 use crate::crypto::{validate_jwt, decrypt_payload, encrypt_payload};
 
@@ -26,36 +26,66 @@ use std::io::Cursor;
 use base64::{prelude::BASE64_STANDARD, Engine};
 
 struct AppState {
-    db: Surreal<Client>,
+    db: Option<Surreal<Client>>,
     producer: producer::Producer,
     jwt_secret: String,
     aes_key: String,
+    registry: bgust_common::registry::RegistryStore,
+}
+
+impl AppState {
+    /// Access the SurrealDB handle, or return a 503 when running memory-only.
+    fn db(&self) -> Result<&Surreal<Client>, StatusCode> {
+        self.db
+            .as_ref()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)
+    }
 }
 
 #[tokio::main]
 async fn main() {
     println!("🚀 BGUST Server - Secure Delivery API starting...");
 
-    // 1. Connect to SurrealDB
+    // 1. Connect to SurrealDB (optional; degrades to memory-only like bgustflow)
     let surreal_endpoint = bgust_common::config::surreal_endpoint();
     let surreal_user = bgust_common::config::surreal_user();
     let surreal_pass = bgust_common::config::surreal_pass();
     let surreal_ns = bgust_common::config::surreal_namespace();
     let surreal_db = bgust_common::config::surreal_database();
     let redpanda_endpoint = bgust_common::config::redpanda_endpoint();
-    let db = Surreal::new::<surrealdb::engine::remote::ws::Ws>(&surreal_endpoint).await.unwrap();
-    db.signin(surrealdb::opt::auth::Root {
-        username: surreal_user.clone(),
-        password: surreal_pass.clone(),
-    }).await.unwrap();
-    db.use_ns(&surreal_ns).use_db(&surreal_db).await.unwrap();
-    let _ = db.query("DEFINE TABLE client_keys SCHEMALESS").await;
-    let _ = db.query("DEFINE TABLE delivery_embeddings SCHEMALESS").await;
-    let _ = db.query("DEFINE TABLE projects SCHEMALESS").await;
-    let _ = db.query("DEFINE TABLE dag_definitions SCHEMALESS").await;
-    let _ = db.query("DEFINE TABLE dag_nodes SCHEMALESS").await;
-    let _ = db.query("DEFINE TABLE dag_edges SCHEMALESS").await;
-    println!("🏛️ Connected to SurrealDB.");
+    let db: Option<Surreal<Client>> = match Surreal::new::<surrealdb::engine::remote::http::Http>(&surreal_endpoint).await {
+        Ok(db) => {
+            match db.signin(surrealdb::opt::auth::Root {
+                username: surreal_user.clone(),
+                password: surreal_pass.clone(),
+            }).await {
+                Ok(_) => match db.use_ns(&surreal_ns).use_db(&surreal_db).await {
+                    Ok(_) => {
+                        let _ = db.query("DEFINE TABLE client_keys SCHEMALESS").await;
+                        let _ = db.query("DEFINE TABLE delivery_embeddings SCHEMALESS").await;
+                        let _ = db.query("DEFINE TABLE projects SCHEMALESS").await;
+                        let _ = db.query("DEFINE TABLE dag_definitions SCHEMALESS").await;
+                        let _ = db.query("DEFINE TABLE dag_nodes SCHEMALESS").await;
+                        let _ = db.query("DEFINE TABLE dag_edges SCHEMALESS").await;
+                        println!("🏛️ Connected to SurrealDB at {}.", surreal_endpoint);
+                        Some(db)
+                    }
+                    Err(e) => {
+                        eprintln!("⚠️ SurrealDB namespace error: {e} — running memory-only");
+                        None
+                    }
+                },
+                Err(e) => {
+                    eprintln!("⚠️ SurrealDB auth failed: {e} — running memory-only");
+                    None
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("⚠️ SurrealDB not available at {surreal_endpoint} ({e}) — running memory-only");
+            None
+        }
+    };
 
     // 2. Connect to Redpanda
     let producer = producer::Producer::new(&redpanda_endpoint);
@@ -68,6 +98,7 @@ async fn main() {
         producer,
         jwt_secret,
         aes_key,
+        registry: bgust_common::registry::RegistryStore::default(),
     });
 
     // 3. Build Axum Router
@@ -91,7 +122,20 @@ async fn main() {
         .route("/api/v1/connectors/{name}/invoke", post(connectors::invoke_connector))
         .with_state(shared_state);
 
-    let addr = SocketAddr::from(([127, 0, 0, 1], 3000));
+    let preferred = bgust_common::config::env_or("BGUST_SERVER_PORT", "3000")
+        .parse::<u16>()
+        .unwrap_or(3000);
+    let port = bgust_common::registry::bind_available(preferred, 100);
+    let _ = bgust_common::registry::register_service(
+        "bgustserver",
+        &format!("http://127.0.0.1:{port}"),
+        "/",
+        "/api/openapi.json",
+        "Secure API Gateway",
+        &["gateway", "api", "auth"],
+    );
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     println!("📢 Server running on http://{}", addr);
     axum::serve(listener, app).await.unwrap();
@@ -205,7 +249,11 @@ async fn handle_execute_secure(
     println!("🔑 [SECURE API] Invocación validada de cliente: {}, proyecto: {}", claims.client_id, claims.project_id);
 
     // 2. Consultar la clave simétrica del cliente en SurrealDB (usando Value para evitar problemas con traits de SurrealValue)
-    let mut query_res = match state.db.query("SELECT encryption_key FROM client_keys WHERE client_id = $client_id AND project_id = $project_id")
+    let db = match state.db() {
+        Ok(db) => db,
+        Err(e) => return (e, "SurrealDB unavailable (memory-only mode)".to_string()).into_response(),
+    };
+    let mut query_res = match db.query("SELECT encryption_key FROM client_keys WHERE client_id = $client_id AND project_id = $project_id")
         .bind(("client_id", claims.client_id.as_str()))
         .bind(("project_id", claims.project_id.as_str()))
         .await {
@@ -239,7 +287,11 @@ async fn handle_execute_secure(
     let request_hash = hex::encode(hasher.finalize());
 
     // 5. Query de Caché en SurrealDB
-    let mut cache_query_res = match state.db.query("SELECT encrypted_response, nonce FROM delivery_embeddings WHERE request_hash = $request_hash AND client_id = $client_id")
+    let cache_db = match state.db() {
+        Ok(db) => db,
+        Err(e) => return (e, "SurrealDB unavailable (memory-only mode)".to_string()).into_response(),
+    };
+    let mut cache_query_res = match cache_db.query("SELECT encrypted_response, nonce FROM delivery_embeddings WHERE request_hash = $request_hash AND client_id = $client_id")
         .bind(("request_hash", request_hash.as_str()))
         .bind(("client_id", claims.client_id.as_str()))
         .await {
@@ -673,17 +725,19 @@ async fn handle_execute_secure(
     };
 
     // 9. Registrar en Caché / SurrealDB
-    let cache_store_res = state.db.query("INSERT INTO delivery_embeddings { client_id: $client_id, project_id: $project_id, request_hash: $request_hash, algorithm: $algorithm, encrypted_response: $enc_resp, nonce: $nonce, created_at: time::now() }")
-        .bind(("client_id", claims.client_id.as_str()))
-        .bind(("project_id", claims.project_id.as_str()))
-        .bind(("request_hash", request_hash.as_str()))
-        .bind(("algorithm", algorithm))
-        .bind(("enc_resp", encrypted_b64.as_str()))
-        .bind(("nonce", new_nonce_hex.as_str()))
-        .await;
+    if let Ok(db) = state.db() {
+        let cache_store_res = db.query("INSERT INTO delivery_embeddings { client_id: $client_id, project_id: $project_id, request_hash: $request_hash, algorithm: $algorithm, encrypted_response: $enc_resp, nonce: $nonce, created_at: time::now() }")
+            .bind(("client_id", claims.client_id.as_str()))
+            .bind(("project_id", claims.project_id.as_str()))
+            .bind(("request_hash", request_hash.as_str()))
+            .bind(("algorithm", algorithm))
+            .bind(("enc_resp", encrypted_b64.as_str()))
+            .bind(("nonce", new_nonce_hex.as_str()))
+            .await;
 
-    if let Err(e) = cache_store_res {
-        println!("⚠️ [SECURE API] Error saving execution to SurrealDB cache: {}", e);
+        if let Err(e) = cache_store_res {
+            println!("⚠️ [SECURE API] Error saving execution to SurrealDB cache: {}", e);
+        }
     }
 
     // 10. Enviar Response Cifrado
@@ -769,7 +823,7 @@ mod tests {
         let surreal_user = bgust_common::config::env_or("SURREALDB_USER", "root");
         let surreal_pass = bgust_common::config::env_or("SURREALDB_PASS", "root");
 
-        let db = Surreal::new::<surrealdb::engine::remote::ws::Ws>(&surreal_endpoint).await.unwrap();
+    let db = Surreal::new::<surrealdb::engine::remote::http::Http>(&surreal_endpoint).await.unwrap();
         db.signin(surrealdb::opt::auth::Root {
             username: surreal_user.clone(),
             password: surreal_pass.clone(),
@@ -790,10 +844,11 @@ mod tests {
 
         let producer = producer::Producer::new(&bgust_common::config::env_or("REDPANDA_ENDPOINT", "localhost:9094"));
         let shared_state = Arc::new(AppState {
-            db,
+            db: Some(db),
             producer,
             jwt_secret: test_jwt_secret.clone(),
             aes_key: test_aes_key.to_string(),
+            registry: bgust_common::registry::RegistryStore::default(),
         });
 
         // Generate JWT

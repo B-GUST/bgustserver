@@ -31,7 +31,8 @@ pub struct Project {
 pub async fn list_projects(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Value>, StatusCode> {
-    let results: Vec<Value> = state.db.query("SELECT * FROM projects ORDER BY created_at DESC")
+    let db = state.db().map_err(|e| e)?;
+    let results: Vec<Value> = db.query("SELECT * FROM projects ORDER BY created_at DESC")
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .take(0)
@@ -53,7 +54,8 @@ pub async fn create_project(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<Project>,
 ) -> Result<Json<Value>, StatusCode> {
-    let _: Vec<Value> = state.db.query("CREATE projects CONTENT { name: $name, description: $description, client_id: $client_id, created_at: time::now() }")
+    let db = state.db().map_err(|e| e)?;
+    let _: Vec<Value> = db.query("CREATE projects CONTENT { name: $name, description: $description, client_id: $client_id, created_at: time::now() }")
         .bind(("name", payload.name.as_str()))
         .bind(("description", payload.description.as_str()))
         .bind(("client_id", payload.client_id.as_str()))
@@ -81,7 +83,8 @@ pub async fn get_project(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, StatusCode> {
-    let record: Option<Value> = state.db.select(("projects", id.as_str()))
+    let db = state.db().map_err(|e| e)?;
+    let record: Option<Value> = db.select(("projects", id.as_str()))
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     match record {
@@ -109,7 +112,8 @@ pub async fn update_project(
     Path(id): Path<String>,
     Json(payload): Json<Project>,
 ) -> Result<Json<Value>, StatusCode> {
-    let _: Option<Value> = state.db.update(("projects", id.as_str()))
+    let db = state.db().map_err(|e| e)?;
+    let _: Option<Value> = db.update(("projects", id.as_str()))
         .content(json!({
             "name": payload.name,
             "description": payload.description,
@@ -117,7 +121,7 @@ pub async fn update_project(
         }))
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let record: Option<Value> = state.db.select(("projects", id.as_str()))
+    let record: Option<Value> = db.select(("projects", id.as_str()))
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     match record {
@@ -142,7 +146,8 @@ pub async fn delete_project(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, StatusCode> {
-    let _: Option<Value> = state.db.delete(("projects", id.as_str()))
+    let db = state.db().map_err(|e| e)?;
+    let _: Option<Value> = db.delete(("projects", id.as_str()))
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(json!({ "status": "deleted", "id": id })))
