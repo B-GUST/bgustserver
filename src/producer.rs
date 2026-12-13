@@ -17,14 +17,18 @@ impl Producer {
         Self { producer }
     }
 
-    pub async fn send_task(&self, topic: &str, payload: &str) {
-        let _ = self.producer
+    pub async fn send_task(&self, topic: &str, payload: &str) -> anyhow::Result<()> {
+        self.producer
             .send(
                 FutureRecord::to(topic)
                     .payload(payload)
                     .key("task"),
                 Duration::from_secs(0),
             )
-            .await;
+            .await
+            .map(|_| ())
+            .map_err(|(err, _msg)| {
+                anyhow::anyhow!("Failed to enqueue task on topic '{}': {}", topic, err)
+            })
     }
 }

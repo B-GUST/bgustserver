@@ -1,4 +1,3 @@
-mod orchestrator;
 mod producer;
 mod crypto;
 mod projects;
@@ -29,7 +28,6 @@ struct AppState {
     db: Option<Surreal<Client>>,
     producer: producer::Producer,
     jwt_secret: String,
-    aes_key: String,
     registry: bgust_common::registry::RegistryStore,
 }
 
@@ -91,35 +89,42 @@ async fn main() {
     let producer = producer::Producer::new(&redpanda_endpoint);
 
     let jwt_secret = bgust_common::auth::jwt_secret();
-    let aes_key = bgust_common::config::aes_encryption_key();
 
     let shared_state = Arc::new(AppState {
         db,
         producer,
         jwt_secret,
-        aes_key,
         registry: bgust_common::registry::RegistryStore::default(),
     });
 
-    // 3. Build Axum Router
+    // 3. Build Axum Router (axum 0.7 path syntax uses `:param`, never `{param}`)
     let swagger = utoipa_swagger_ui::SwaggerUi::new("/docs")
         .url("/api/openapi.json", ApiDoc::openapi());
 
-    let app = Router::new()
-        .merge(swagger)
-        .route("/", get(|| async { "BGUST Secure API Gateway" }))
+    // Protected surface: a valid JWT (validated by bgust-common) is mandatory.
+    let protected = Router::new()
         .route("/crawl", post(handle_crawl))
-        .route("/api/v1/execute", post(handle_execute_secure))
         .route("/api/v1/projects", get(projects::list_projects).post(projects::create_project))
-        .route("/api/v1/projects/{id}", get(projects::get_project).put(projects::update_project).delete(projects::delete_project))
+        .route("/api/v1/projects/:id", get(projects::get_project).put(projects::update_project).delete(projects::delete_project))
         .route("/api/v1/simulate/montecarlo", post(simulate::handle_monte_carlo))
         .route("/api/v1/dag/definitions", post(dag::create_dag).get(dag::list_dags))
         .route("/api/v1/dag/nodes", post(dag::create_dag_node))
         .route("/api/v1/dag/edges", post(dag::create_dag_edge))
-        .route("/api/v1/dag/{dag_id}/graph", get(dag::get_dag_graph))
+        .route("/api/v1/dag/:dag_id/graph", get(dag::get_dag_graph))
         .route("/api/v1/connectors", get(connectors::list_connectors))
         .route("/api/v1/connectors/health", get(connectors::health_connectors))
-        .route("/api/v1/connectors/{name}/invoke", post(connectors::invoke_connector))
+        .route("/api/v1/connectors/:name/invoke", post(connectors::invoke_connector))
+        .layer(axum::middleware::from_fn(bgust_common::auth::auth_middleware));
+
+    let app = Router::new()
+        .merge(swagger)
+        .route("/", get(|| async { "BGUST Secure API Gateway" }))
+        .route("/health", get(health))
+        // `/api/v1/execute` keeps its own JWT validation (claims.client_id / claims.project_id).
+        .route("/api/v1/execute", post(handle_execute_secure))
+        .merge(protected)
+        .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024))
+        .layer(bgust_common::config::cors_layer())
         .with_state(shared_state);
 
     let preferred = bgust_common::config::env_or("BGUST_SERVER_PORT", "3000")
@@ -129,7 +134,7 @@ async fn main() {
     let _ = bgust_common::registry::register_service(
         "bgustserver",
         &format!("http://127.0.0.1:{port}"),
-        "/",
+        "/health",
         "/api/openapi.json",
         "Secure API Gateway",
         &["gateway", "api", "auth"],
@@ -139,6 +144,11 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     println!("📢 Server running on http://{}", addr);
     axum::serve(listener, app).await.unwrap();
+}
+
+/// Public liveness probe used by the ecosystem registry / orchestrator.
+async fn health() -> axum::Json<serde_json::Value> {
+    axum::Json(json!({ "status": "ok", "service": "bgustserver" }))
 }
 
 #[derive(Deserialize, Serialize, utoipa::ToSchema)]
@@ -152,6 +162,7 @@ struct CrawlRequest {
     request_body = CrawlRequest,
     responses(
         (status = 200, description = "Crawl task queued successfully", body = String),
+        (status = 400, description = "Crawl URL rejected by the SSRF guard", body = bgust_common::types::ApiError),
         (status = 500, description = "Internal server error", body = bgust_common::types::ApiError),
     ),
     tag = "Crawl",
@@ -159,9 +170,97 @@ struct CrawlRequest {
 async fn handle_crawl(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<CrawlRequest>,
-) -> &'static str {
-    state.producer.send_task("crawl_tasks", &serde_json::to_string(&payload).unwrap()).await;
-    "Task queued"
+) -> Result<Json<&'static str>, (StatusCode, String)> {
+    if !is_safe_crawl_url(&payload.url) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Crawl URL is not allowed: {}", payload.url),
+        ));
+    }
+
+    let body = serde_json::to_string(&payload)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to serialize crawl task: {}", e)))?;
+
+    state.producer.send_task("crawl_tasks", &body).await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to enqueue crawl task: {}", e)))?;
+
+    Ok(Json("Task queued"))
+}
+
+/// SSRF guard: only public `http(s)` targets are accepted for crawling.
+///
+/// Rejects non-HTTP schemes, embedded credentials, loopback, link-local
+/// (cloud metadata), private IPv4 ranges and IPv6 loopback/link-local.
+fn is_safe_crawl_url(url: &str) -> bool {
+    let normalized = url.trim().to_ascii_lowercase();
+    let remainder = if let Some(rest) = normalized.strip_prefix("http://") {
+        rest
+    } else if let Some(rest) = normalized.strip_prefix("https://") {
+        rest
+    } else {
+        return false;
+    };
+
+    // Authority is everything before the path / query / fragment.
+    let authority = remainder
+        .split(|c| c == '/' || c == '?' || c == '#')
+        .next()
+        .unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        // Empty host or embedded credentials (user:pass@host).
+        return false;
+    }
+
+    // Extract the host, stripping the port and IPv6 brackets.
+    let (host, is_ipv6_literal) = if let Some(stripped) = authority.strip_prefix('[') {
+        match stripped.split(']').next() {
+            Some(inner) => (inner, true),
+            None => return false,
+        }
+    } else {
+        (authority.split(':').next().unwrap_or(""), false)
+    };
+
+    if host.is_empty() {
+        return false;
+    }
+
+    if host == "localhost" || host.ends_with(".localhost") {
+        return false;
+    }
+
+    if is_ipv6_literal {
+        // ::1 (loopback), fc00::/7 (unique local), fe80::/10 (link-local).
+        if host == "::1"
+            || host == "0:0:0:0:0:0:0:1"
+            || host.starts_with("fc")
+            || host.starts_with("fd")
+            || host.starts_with("fe80")
+        {
+            return false;
+        }
+        return true;
+    }
+
+    // IPv4 private / loopback / link-local / reserved ranges.
+    let octets: Vec<&str> = host.split('.').collect();
+    if octets.len() == 4 {
+        let parsed: Option<Vec<u32>> = octets.iter().map(|o| o.parse::<u32>().ok()).collect();
+        if let Some(o) = parsed {
+            let blocked = o[0] == 0                      // 0.0.0.0/8
+                || o[0] == 10                          // 10.0.0.0/8
+                || o[0] == 127                         // 127.0.0.0/8
+                || (o[0] == 169 && o[1] == 254)        // 169.254.0.0/16 (cloud metadata)
+                || (o[0] == 172 && (16..=31).contains(&o[1])) // 172.16.0.0/12
+                || (o[0] == 192 && o[1] == 168)        // 192.168.0.0/16
+                || o[0] >= 224;                        // multicast / reserved
+            if blocked {
+                return false;
+            }
+        }
+    }
+
+    true
 }
 
 // ==========================================
@@ -208,6 +307,23 @@ fn load_df_from_parquet_base64(b64_data: &str) -> anyhow::Result<DataFrame> {
     let cursor = Cursor::new(bytes);
     let df = ParquetReader::new(cursor).finish()?;
     Ok(df)
+}
+
+/// Convierte una columna de Polars a `Vec<f64>` sin recurrir a `unwrap()`.
+fn column_as_f64_vec(col: &Series) -> Result<Vec<f64>, String> {
+    let casted = col
+        .cast(&DataType::Float64)
+        .map_err(|e| format!("Column '{}' cannot be cast to Float64: {}", col.name(), e))?;
+    let values = casted
+        .f64()
+        .map_err(|e| format!("Column '{}' is not a Float64 series: {}", col.name(), e))?;
+    Ok(values.into_iter().flatten().collect())
+}
+
+/// Acota el número de pasos de entrenamiento: evita DoS por valores negativos
+/// (que castearían a `usize::MAX`) o desmedidamente grandes.
+fn clamp_training_steps(steps: i64) -> usize {
+    steps.clamp(1, 10_000) as usize
 }
 
 #[utoipa::path(
@@ -266,13 +382,15 @@ async fn handle_execute_secure(
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("Database fetch error: {}", e)).into_response(),
     };
 
-    // Clave de respaldo desde variable de entorno si no está en DB
+    // La clave simétrica debe estar provisionada en la base de datos para el par
+    // (client_id, project_id). No existe clave de respaldo: si falta, la petición
+    // se rechaza en lugar de usar una clave global (posiblemente de todos ceros).
     let key_hex = match record {
-        Some(v) => v["encryption_key"].as_str().unwrap_or(&state.aes_key).to_string(),
-        None => {
-            println!("⚠️ [SECURE API] No key found for client in database. Using AES_ENCRYPTION_KEY from environment.");
-            state.aes_key.clone()
-        }
+        Some(v) => match v["encryption_key"].as_str() {
+            Some(key) if !key.trim().is_empty() => key.to_string(),
+            _ => return (StatusCode::FORBIDDEN, "Client encryption key not provisioned".to_string()).into_response(),
+        },
+        None => return (StatusCode::FORBIDDEN, "Client encryption key not provisioned".to_string()).into_response(),
     };
 
     // 3. Desencriptar Request Payload en memoria
@@ -291,9 +409,10 @@ async fn handle_execute_secure(
         Ok(db) => db,
         Err(e) => return (e, "SurrealDB unavailable (memory-only mode)".to_string()).into_response(),
     };
-    let mut cache_query_res = match cache_db.query("SELECT encrypted_response, nonce FROM delivery_embeddings WHERE request_hash = $request_hash AND client_id = $client_id")
+    let mut cache_query_res = match cache_db.query("SELECT encrypted_response, nonce FROM delivery_embeddings WHERE request_hash = $request_hash AND client_id = $client_id AND project_id = $project_id")
         .bind(("request_hash", request_hash.as_str()))
         .bind(("client_id", claims.client_id.as_str()))
+        .bind(("project_id", claims.project_id.as_str()))
         .await {
             Ok(res) => res,
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("Database cache query error: {}", e)).into_response(),
@@ -320,13 +439,20 @@ async fn handle_execute_secure(
         Err(e) => return (StatusCode::BAD_REQUEST, format!("Invalid JSON inside encrypted payload: {}", e)).into_response(),
     };
 
-    println!("🔓 [SECURE API] Parámetros desencriptados correctamente: {:?}", decrypted_json);
-
     let algorithm = decrypted_json["algorithm"].as_str().unwrap_or("unknown");
     let config = &decrypted_json["config"];
     let data_format = decrypted_json["data_format"].as_str().unwrap_or("json");
     let data = &decrypted_json["data"];
     let data_b64 = data.as_str().unwrap_or("");
+
+    // El payload desencriptado nunca se imprime: solo metadatos no sensibles.
+    tracing::info!(
+        "🔓 [SECURE API] Payload desencriptado correctamente: client_id={} project_id={} algorithm={} data_format={}",
+        claims.client_id,
+        claims.project_id,
+        algorithm,
+        data_format
+    );
 
     // 7. Ejecución Real/Inferencia del Bloque LEGO Seleccionado
     let result_value = match algorithm {
@@ -427,8 +553,14 @@ async fn handle_execute_secure(
                             Err(e) => return (StatusCode::BAD_REQUEST, format!("Column '{}' not found: {}", col_b_name, e)).into_response(),
                         };
 
-                        let a_vec: Vec<f64> = col_a.cast(&DataType::Float64).unwrap().f64().unwrap().into_iter().flatten().collect();
-                        let b_vec: Vec<f64> = col_b.cast(&DataType::Float64).unwrap().f64().unwrap().into_iter().flatten().collect();
+                        let a_vec: Vec<f64> = match column_as_f64_vec(col_a) {
+                            Ok(v) => v,
+                            Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+                        };
+                        let b_vec: Vec<f64> = match column_as_f64_vec(col_b) {
+                            Ok(v) => v,
+                            Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+                        };
 
                         if a_vec.len() != b_vec.len() || a_vec.is_empty() {
                             return (StatusCode::BAD_REQUEST, "Vectors in Parquet columns must have matching dimensions and not be empty".to_string()).into_response();
@@ -508,8 +640,14 @@ async fn handle_execute_secure(
                             Ok(c) => c,
                             Err(e) => return (StatusCode::BAD_REQUEST, format!("Column '{}' not found: {}", col_y_name, e)).into_response(),
                         };
-                        let x_vec: Vec<f64> = col_x.cast(&DataType::Float64).unwrap().f64().unwrap().into_iter().flatten().collect();
-                        let y_vec: Vec<f64> = col_y.cast(&DataType::Float64).unwrap().f64().unwrap().into_iter().flatten().collect();
+                        let x_vec: Vec<f64> = match column_as_f64_vec(col_x) {
+                            Ok(v) => v,
+                            Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+                        };
+                        let y_vec: Vec<f64> = match column_as_f64_vec(col_y) {
+                            Ok(v) => v,
+                            Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+                        };
                         let n = x_vec.len() as f64;
                         if n < 2.0 {
                             return (StatusCode::BAD_REQUEST, format!("Insufficient data to fit LinearRegression (n={})", n)).into_response();
@@ -547,7 +685,10 @@ async fn handle_execute_secure(
                         Ok(df) => {
                             let col_x_name = config["col_x"].as_str().unwrap_or("x");
                             match df.column(col_x_name) {
-                                Ok(c) => c.cast(&DataType::Float64).unwrap().f64().unwrap().into_iter().flatten().collect(),
+                                Ok(c) => match column_as_f64_vec(c) {
+                                    Ok(v) => v,
+                                    Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+                                },
                                 Err(e) => return (StatusCode::BAD_REQUEST, format!("Column '{}' not found: {}", col_x_name, e)).into_response(),
                             }
                         }
@@ -587,15 +728,24 @@ async fn handle_execute_secure(
                             Ok(c) => c,
                             Err(e) => return (StatusCode::BAD_REQUEST, format!("Column '{}' not found: {}", col_y_name, e)).into_response(),
                         };
-                        let x_vec: Vec<f64> = col_x.cast(&DataType::Float64).unwrap().f64().unwrap().into_iter().flatten().collect();
-                        let y_vec: Vec<f64> = col_y.cast(&DataType::Float64).unwrap().f64().unwrap().into_iter().flatten().collect();
+                        let x_vec: Vec<f64> = match column_as_f64_vec(col_x) {
+                            Ok(v) => v,
+                            Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+                        };
+                        let y_vec: Vec<f64> = match column_as_f64_vec(col_y) {
+                            Ok(v) => v,
+                            Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+                        };
                         let lr = config["learning_rate"].as_f64().unwrap_or(0.01);
-                        let steps = config["steps"].as_i64().unwrap_or(50) as usize;
+                        let steps = clamp_training_steps(config["steps"].as_i64().unwrap_or(50));
                         let mut w = 0.0f64;
                         let mut b = 0.0f64;
                         let n = x_vec.len() as f64;
                         if n < 1.0 {
-                            return (StatusCode::BAD_REQUEST, "Empty dataset for LogisticRegression".to_string()).into_response();
+                            return (StatusCode::BAD_REQUEST, "Empty dataset for LogisticRegression".to_string()).into_response(),
+                        }
+                        if x_vec.len() != y_vec.len() {
+                            return (StatusCode::BAD_REQUEST, "Feature and label columns must have the same number of rows".to_string()).into_response(),
                         }
                         let sigmoid = |z: f64| -> f64 { 1.0 / (1.0 + (-z).exp()) };
                         for _ in 0..steps {
@@ -630,7 +780,10 @@ async fn handle_execute_secure(
                         Ok(df) => {
                             let col_x_name = config["col_x"].as_str().unwrap_or("x");
                             match df.column(col_x_name) {
-                                Ok(c) => c.cast(&DataType::Float64).unwrap().f64().unwrap().into_iter().flatten().collect(),
+                                Ok(c) => match column_as_f64_vec(c) {
+                                    Ok(v) => v,
+                                    Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+                                },
                                 Err(e) => return (StatusCode::BAD_REQUEST, format!("Column '{}' not found: {}", col_x_name, e)).into_response(),
                             }
                         }
@@ -659,7 +812,10 @@ async fn handle_execute_secure(
                     Ok(df) => {
                         let str_cols: Vec<&Series> = df.get_columns().iter().filter(|s| matches!(s.dtype(), DataType::String)).collect();
                         if !str_cols.is_empty() {
-                            str_cols[0].str().unwrap().get(0).unwrap_or("").to_string()
+                            match str_cols[0].str() {
+                                Ok(ca) => ca.get(0).unwrap_or("").to_string(),
+                                Err(e) => return (StatusCode::BAD_REQUEST, format!("Polars read string column error: {}", e)).into_response(),
+                            }
                         } else {
                             "".to_string()
                         }
@@ -847,7 +1003,6 @@ mod tests {
             db: Some(db),
             producer,
             jwt_secret: test_jwt_secret.clone(),
-            aes_key: test_aes_key.to_string(),
             registry: bgust_common::registry::RegistryStore::default(),
         });
 
@@ -977,5 +1132,41 @@ mod tests {
         assert_eq!(dec_response_json_parquet["intercept"], 0.0);
         assert_eq!(dec_response_json_parquet["r_squared"], 1.0);
     }
-}
 
+    #[test]
+    fn crawl_url_guard_accepts_public_http_targets() {
+        assert!(is_safe_crawl_url("https://example.com"));
+        assert!(is_safe_crawl_url("https://example.com/path?query=1"));
+        assert!(is_safe_crawl_url("http://example.com"));
+    }
+
+    #[test]
+    fn crawl_url_guard_rejects_internal_and_non_http_targets() {
+        assert!(!is_safe_crawl_url("http://127.0.0.1"));
+        assert!(!is_safe_crawl_url("http://127.0.0.1:8080/admin"));
+        assert!(!is_safe_crawl_url("http://169.254.169.254/latest/meta-data"));
+        assert!(!is_safe_crawl_url("http://localhost:3000"));
+        assert!(!is_safe_crawl_url("http://10.0.0.5"));
+        assert!(!is_safe_crawl_url("http://172.16.0.1"));
+        assert!(!is_safe_crawl_url("http://172.31.255.254"));
+        assert!(!is_safe_crawl_url("http://192.168.1.1"));
+        assert!(!is_safe_crawl_url("http://0.0.0.0"));
+        assert!(!is_safe_crawl_url("http://[::1]:8080/"));
+        assert!(!is_safe_crawl_url("file:///etc/passwd"));
+        assert!(!is_safe_crawl_url("http://user:pass@example.com"));
+        assert!(!is_safe_crawl_url("ftp://example.com"));
+        assert!(!is_safe_crawl_url(""));
+    }
+
+    #[test]
+    fn training_steps_are_clamped_to_a_safe_range() {
+        assert_eq!(clamp_training_steps(-1), 1);
+        assert_eq!(clamp_training_steps(0), 1);
+        assert_eq!(clamp_training_steps(1), 1);
+        assert_eq!(clamp_training_steps(50), 50);
+        assert_eq!(clamp_training_steps(10_000), 10_000);
+        assert_eq!(clamp_training_steps(10_001), 10_000);
+        assert_eq!(clamp_training_steps(i64::MAX), 10_000);
+        assert_eq!(clamp_training_steps(i64::MIN), 1);
+    }
+}
