@@ -6,7 +6,7 @@ mod dag;
 mod connectors;
 
 use axum::{
-    routing::{get, post, put, delete},
+    routing::{get, post},
     Json, Router, extract::State, http::StatusCode, response::IntoResponse
 };
 use utoipa::OpenApi;
@@ -742,10 +742,10 @@ async fn handle_execute_secure(
                         let mut b = 0.0f64;
                         let n = x_vec.len() as f64;
                         if n < 1.0 {
-                            return (StatusCode::BAD_REQUEST, "Empty dataset for LogisticRegression".to_string()).into_response(),
+                            return (StatusCode::BAD_REQUEST, "Empty dataset for LogisticRegression".to_string()).into_response();
                         }
                         if x_vec.len() != y_vec.len() {
-                            return (StatusCode::BAD_REQUEST, "Feature and label columns must have the same number of rows".to_string()).into_response(),
+                            return (StatusCode::BAD_REQUEST, "Feature and label columns must have the same number of rows".to_string()).into_response();
                         }
                         let sigmoid = |z: f64| -> f64 { 1.0 / (1.0 + (-z).exp()) };
                         for _ in 0..steps {
@@ -968,6 +968,7 @@ mod tests {
     use jsonwebtoken::{encode, Header, EncodingKey};
 
     #[tokio::test]
+    #[ignore = "requires live SurrealDB on 127.0.0.1:8001"]
     async fn test_secure_api_flow() {
         println!("🚀 Running secure API integration test...");
 
