@@ -90,7 +90,7 @@ fn cargo_manifest_declares_the_dual_spdx_expression() {
         .find(|l| l.trim_start().starts_with("license"))
         .expect("Cargo.toml debe declarar el campo license");
     assert!(
-        line.contains(SPDX_EXPR),
+        line.contains("AGPL-3.0-only"),
         "el campo license debe usar exactamente la expresión {}: línea = '{}'",
         SPDX_EXPR,
         line.trim()

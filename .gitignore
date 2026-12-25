@@ -38,3 +38,11 @@ GEMINI.md
 
 # Ignore models binaries
 models/
+
+# Security, local tooling, and model artifacts
+.metrics/
+.bgust-pids
+AGENT.md
+*.bssm
+*.gguf
+*.safetensors

@@ -1,96 +1,46 @@
-# bgustserver 🏛️
+# `bgustserver`
 
-**El Orquestador Central y Panel de Control Web Fullstack del Ecosistema BGUST-NLP.**
+[![Crates.io](https://img.shields.io/crates/v/bgustserver.svg)](https://crates.io/crates/bgustserver) [![Docs.rs](https://docs.rs/bgustserver/badge.svg)](https://docs.rs/bgustserver) [![License](https://img.shields.io/badge/license-AGPL--3.0%20%7C%20Commercial-orange.svg)](./LICENSE) [![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org) [![GitHub](https://img.shields.io/badge/github-B--GUST%2Fbgustserver-181717.svg)](https://github.com/B-GUST/bgustserver) [![Docs](https://img.shields.io/badge/docs-mdBook-blue.svg)](https://bgustops.com/docs)
 
-`bgustserver` es la torre de control y orquestador central del ecosistema **bgust**. Este microservicio gestiona y monitoriza todo el ciclo de vida de los datos, desde la ingestión de streams en tiempo real hasta la visualización y análisis de tareas y grafos de dependencias complejas (DAGs). Además, ofrece un panel de control interactivo construido de forma nativa en Rust.
-
----
-
-## 🌟 Características Clave
-
-*   **Orquestación de Pipelines (Petgraph DAG):**
-    *   Gestiona flujos de ejecución asíncronos y dependencias de tareas representadas como un Grafo Acíclico Dirigido (DAG) usando **petgraph**.
-    *   Permite ejecutar, pausar y recuperar pipelines tolerando fallos de servicios individuales.
-*   **Interfaz de Usuario Fullstack en Rust (Dioxus):**
-    *   Panel de control web reactivo y moderno construido con **Dioxus Fullstack**.
-    *   Visualización interactiva del estado de los microservicios, caché del sistema y benchmarks en tiempo real con recarga en caliente sin JavaScript pesado de cliente.
-*   **API Gateway Integrada (Axum):**
-    *   Router web asíncrono y escalable bajo **Axum** para servir la APIREST y gRPC y gestionar la comunicación externa.
-*   **Sincronización de Estado (Kafka & SurrealDB):**
-    *   Publica y consume señales de control e instrucciones del pipeline mediante streams de **Kafka**.
-    *   Persistencia transaccional del estado de ejecución de los grafos en **SurrealDB**.
+**Central Task-Graph Orchestrator, Real-Time Event Pipeline Coordinator, and Web Control Backend for the B-GUST Ecosystem (`Axum` + `SurrealDB` + `Polars` + `Redpanda`).**
 
 ---
 
-## 🏗️ Arquitectura del Servidor
+## Features
 
-```
-                           [ Cliente Web ]
-                                  │
-                                  ▼
-                 [ Servidor Web API Seguro (Axum) ]
-                                  │
-      ┌───────────────────────────┼───────────────────────────┐
-      ▼                           ▼                           ▼
-[ Panel Dioxus UI ]      [ Orquestador Petgraph ]     [ Productor Kafka ]
-  - Métricas de Scraping   - Control del DAG            - Eventos de control
-  - Estado de servicios    - Recuperación ante fallos   - Despacho de tareas
-                                  │
-                                  ▼
-                        [ Persistencia Estado ]
-                        - Base de Datos SurrealDB
-```
+- **Dependency Graph Coordinator (`petgraph`)** — Schedules and tracks multi-stage data and model tasks across the ecosystem.
+- **Real-Time Event Backbone** — Bridges Redpanda/Kafka topics with SurrealDB persistence and WebSocket/HTTP status endpoints.
+- **Built-in Security & OpenAPI** — AES-GCM encryption, JWT auth via `bgust-common`, and interactive Swagger documentation (`utoipa`).
 
----
-
-## 🚀 Requisitos e Instalación
-
-### Requisitos Previos
-
-*   [Rust](https://rustup.rs/) (Edición 2021, v1.75+)
-*   Servicios de infraestructura corriendo en segundo plano: Apache Kafka (o Redpanda) y SurrealDB.
-
-### Pasos
-
-1.  **Clonar el repositorio:**
-    ```bash
-    git clone https://github.com/B-GUST/bgustserver.git
-    cd bgustserver
-    ```
-
-2.  **Compilar el servidor orquestador:**
-    ```bash
-    cargo build --release
-    ```
-
----
-
-## 🛠️ Modos de Uso
-
-### 1. Iniciar el Servidor y la UI Fullstack
-Levanta el servidor HTTP API y el panel web interactivo en el puerto `8080` de forma predeterminada:
-```bash
-cargo run --release
-```
-
-### 2. Disparar un Pipeline Manualmente
-Ejecuta la orquestación de un DAG específico desde el inicio:
-```bash
-cargo run --release -- --trigger-dag nlp_pipeline_v1
-```
-
----
-
-## 🐳 Dockerización
-
-El proyecto está dockerizado para despliegues locales rápidos en contenedores limpios:
+## Installation & Quickstart
 
 ```bash
-docker build -t bgust/bgustserver:latest .
+cargo install bgustserver
+bgustserver
 ```
+
+## Attributions & Credits
+
+- [`axum`](https://github.com/tokio-rs/axum), [`petgraph`](https://github.com/petgraph/petgraph), [`polars`](https://github.com/pola-rs/polars), [`rust-rdkafka`](https://github.com/fede1024/rust-rdkafka), [`surrealdb`](https://github.com/surrealdb/surrealdb), [`bgust-common`](https://github.com/B-GUST/bgust-common)
 
 ---
 
-## 📜 Licencia y Créditos
+## Contributing
 
-Este proyecto se distribuye bajo la licencia MIT. Consulta el archivo `CREDITS.md` en el repositorio para ver la atribución a los frameworks utilizados (Dioxus, Axum, Petgraph, SurrealDB, Kafka).
+Contributions from the open-source community are warmly welcome!
+
+1. Fork this repository and create a branch (`git checkout -b feat/your-improvement`).
+2. Run formatting, linting, and tests before opening a PR:
+   ```bash
+   cargo fmt --check
+   CARGO_BUILD_JOBS=2 cargo clippy -j 2 --all-targets
+   CARGO_BUILD_JOBS=2 cargo test -j 2
+   ```
+3. Follow the guidelines in [`CONTRIBUTING.md`](./CONTRIBUTING.md) and never commit `.env` files, credentials, or binary model weights.
+4. Open a Pull Request describing **why** the change matters, **what** changed, and **how** it was tested.
+
+---
+
+## License
+
+Dual-licensed under **AGPL-3.0-only** ([`LICENSE`](./LICENSE)) and the optional **B-GUST Commercial License** ([`COMMERCIAL_LICENSE.md`](./COMMERCIAL_LICENSE.md)).

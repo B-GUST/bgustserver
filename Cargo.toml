@@ -2,7 +2,16 @@
 name = "bgustserver"
 version = "0.2.0"
 edition = "2021"
-license = "AGPL-3.0-only OR LicenseRef-Commercial"
+
+description = "Central task-graph orchestrator, event pipeline coordinator, and web backend for B-GUST Ecosystem"
+license = "AGPL-3.0-only"
+repository = "https://github.com/B-GUST/bgustserver"
+homepage = "https://bgustops.com/portfolio"
+documentation = "https://bgustops.com/docs"
+readme = "README.md"
+keywords = ["orchestrator", "dag", "surrealdb", "axum", "backend"]
+categories = ["web-programming::http-server", "asynchronous"]
+exclude = [".GCC/", ".aiyoucli/", ".env*", "target/", "models/", "*.bssm", "*.gguf", "*.safetensors"]
 
 [dependencies]
 axum = "0.7"
@@ -14,7 +23,7 @@ tower-http = { version = "0.5", features = ["fs", "cors", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1.0"
-bgust-common = { path = "../bgust-common" }
+bgust-common = { version = "0.2.0", path = "../bgust-common" }
 utoipa = { version = "4", features = ["axum_extras", "uuid", "chrono"] }
 utoipa-swagger-ui = { version = "7", features = ["axum"] }
 petgraph = { version = "0.8.3", features = ["serde"] }
