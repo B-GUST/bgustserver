@@ -1,0 +1,25 @@
+bgustserver — Secure Delivery API Gateway
+==========================================
+
+Copyright (c) 2026 Benito August (B-GUST).
+
+Este componente forma parte del B-GUST Ecosystem (bgustecosystem):
+orquestación de pipelines, gateway seguro de inferencia y gestión de DAGs.
+
+  Titular:       Benito August (B-GUST)
+  Web:           https://bgustops.com
+  Contacto:      services@bgustops.com
+
+Licenciamiento dual
+-------------------
+SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
+
+  - GNU Affero General Public License v3.0  -> ver LICENSE
+  - Licencia comercial B-GUST               -> ver COMMERCIAL_LICENSE.md
+
+Avisos
+------
+Este producto incluye software desarrollado por terceros (ecosistema Rust y
+crates declarados en Cargo.toml: axum, tokio, surrealdb, petgraph, polars,
+rdkafka, utoipa, entre otros), cada uno bajo su propia licencia, con sus avisos
+en los ficheros COPYING/LICENSE de las respectivas distribuciones.

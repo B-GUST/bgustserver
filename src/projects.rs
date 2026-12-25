@@ -11,6 +11,7 @@ use utoipa::ToSchema;
 use crate::AppState;
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
+/// Proyecto asociado a un cliente del ecosistema.
 pub struct Project {
     pub id: Option<String>,
     pub name: String,
@@ -28,6 +29,7 @@ pub struct Project {
     ),
     tag = "Projects"
 )]
+/// GET /api/v1/projects: lista los proyectos por fecha de creación.
 pub async fn list_projects(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Value>, StatusCode> {
@@ -50,6 +52,7 @@ pub async fn list_projects(
     ),
     tag = "Projects"
 )]
+/// POST /api/v1/projects: crea un proyecto nuevo.
 pub async fn create_project(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<Project>,
@@ -79,6 +82,7 @@ pub async fn create_project(
     ),
     tag = "Projects"
 )]
+/// GET /api/v1/projects/{id}: devuelve un proyecto o 404.
 pub async fn get_project(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -107,6 +111,7 @@ pub async fn get_project(
     ),
     tag = "Projects"
 )]
+/// PUT /api/v1/projects/{id}: actualiza un proyecto existente o 404.
 pub async fn update_project(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -142,6 +147,7 @@ pub async fn update_project(
     ),
     tag = "Projects"
 )]
+/// DELETE /api/v1/projects/{id}: elimina el proyecto.
 pub async fn delete_project(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,

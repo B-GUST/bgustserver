@@ -24,6 +24,7 @@ use polars::prelude::*;
 use std::io::Cursor;
 use base64::{prelude::BASE64_STANDARD, Engine};
 
+/// Estado compartido de la aplicación (DB opcional, productor Kafka, secreto JWT y registro).
 struct AppState {
     db: Option<Surreal<Client>>,
     producer: producer::Producer,
@@ -167,6 +168,7 @@ struct CrawlRequest {
     ),
     tag = "Crawl",
 )]
+/// POST /crawl: encola una tarea de crawling tras aplicar el guard SSRF.
 async fn handle_crawl(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<CrawlRequest>,
@@ -341,6 +343,7 @@ fn clamp_training_steps(steps: i64) -> usize {
     ),
     tag = "Inference",
 )]
+/// POST /api/v1/execute: ejecuta un bloque LEGO cifrado (AES-256-GCM + JWT) con caché en SurrealDB.
 async fn handle_execute_secure(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,

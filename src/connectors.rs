@@ -11,6 +11,7 @@ use utoipa::ToSchema;
 use crate::AppState;
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+/// Descriptor de un conector del ecosistema (entrada del registro vivo o valor por defecto).
 pub struct Connector {
     pub name: String,
     pub base_url: String,
@@ -22,12 +23,14 @@ pub struct Connector {
 }
 
 #[derive(Debug, Serialize, ToSchema)]
+/// Catálogo de conectores junto con la política de invocación local-only.
 pub struct ConnectorCatalog {
     pub connectors: Vec<Connector>,
     pub policy: Value,
 }
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
+/// Resultado de un health check individual de un conector.
 pub struct HealthCheckResult {
     pub name: String,
     pub base_url: String,
@@ -139,6 +142,7 @@ fn invoke_target(connector: &Connector) -> String {
     ),
     tag = "Connectors"
 )]
+/// GET /api/v1/connectors: sirve el catálogo y la política de solo localhost.
 pub async fn list_connectors(
     State(state): State<Arc<AppState>>,
 ) -> Json<ConnectorCatalog> {
@@ -161,6 +165,7 @@ pub async fn list_connectors(
     ),
     tag = "Connectors"
 )]
+/// GET /api/v1/connectors/health: sondea cada conector habilitado (timeout de 2 s).
 pub async fn health_connectors(
     State(state): State<Arc<AppState>>,
 ) -> Json<Vec<HealthCheckResult>> {
@@ -218,6 +223,7 @@ pub async fn health_connectors(
     ),
     tag = "Connectors"
 )]
+/// POST /api/v1/connectors/{name}/invoke: proxy del payload JSON al conector objetivo.
 pub async fn invoke_connector(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(name): axum::extract::Path<String>,

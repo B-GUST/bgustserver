@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
+/// Parámetros de la simulación Monte Carlo de éxito/coste por documento.
 pub struct MonteCarloRequest {
     pub iterations: usize,
     pub base_success_rate: f64,
@@ -11,6 +12,7 @@ pub struct MonteCarloRequest {
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
+/// Resultado agregado de la simulación (éxito esperado, coste e intervalo IC-95%).
 pub struct MonteCarloResponse {
     pub expected_success_rate: f64,
     pub successful_docs: usize,
@@ -31,6 +33,7 @@ pub struct MonteCarloResponse {
     ),
     tag = "Simulation"
 )]
+/// POST /api/v1/simulate/montecarlo: valida la entrada y ejecuta la simulación.
 pub async fn handle_monte_carlo(
     Json(payload): Json<MonteCarloRequest>,
 ) -> Result<Json<MonteCarloResponse>, StatusCode> {

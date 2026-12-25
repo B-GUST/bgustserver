@@ -9,6 +9,7 @@ use base64::{prelude::BASE64_STANDARD, Engine};
 use rand::RngCore;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+/// Claims JWT de autenticación del ecosistema (sujeto, cliente y proyecto).
 pub struct Claims {
     pub sub: String,
     pub client_id: String,

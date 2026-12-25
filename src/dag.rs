@@ -11,6 +11,7 @@ use utoipa::ToSchema;
 use crate::AppState;
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
+/// Nodo de un DAG persistido en SurrealDB.
 pub struct DagNode {
     pub id: Option<String>,
     pub dag_id: String,
@@ -20,6 +21,7 @@ pub struct DagNode {
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
+/// Arista dirigida entre dos nodos de un DAG.
 pub struct DagEdge {
     pub id: Option<String>,
     pub dag_id: String,
@@ -28,6 +30,7 @@ pub struct DagEdge {
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
+/// Definición (metadatos) de un workflow DAG.
 pub struct DagDefinition {
     pub id: Option<String>,
     pub name: String,
@@ -45,6 +48,7 @@ pub struct DagDefinition {
     ),
     tag = "DAG"
 )]
+/// POST /api/v1/dag/definitions: crea una definición de DAG.
 pub async fn create_dag(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<DagDefinition>,
@@ -70,6 +74,7 @@ pub async fn create_dag(
     ),
     tag = "DAG"
 )]
+/// GET /api/v1/dag/definitions: lista las definiciones por fecha de creación.
 pub async fn list_dags(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Value>, StatusCode> {
@@ -92,6 +97,7 @@ pub async fn list_dags(
     ),
     tag = "DAG"
 )]
+/// POST /api/v1/dag/nodes: registra un nodo dentro de un DAG.
 pub async fn create_dag_node(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<DagNode>,
@@ -120,6 +126,7 @@ pub async fn create_dag_node(
     ),
     tag = "DAG"
 )]
+/// POST /api/v1/dag/edges: registra una arista dirigida entre nodos.
 pub async fn create_dag_edge(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<DagEdge>,
@@ -148,6 +155,7 @@ pub async fn create_dag_edge(
     ),
     tag = "DAG"
 )]
+/// GET /api/v1/dag/{dag_id}/graph: devuelve el grafo completo (nodos y aristas).
 pub async fn get_dag_graph(
     State(state): State<Arc<AppState>>,
     Path(dag_id): Path<String>,
